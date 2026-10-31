@@ -1,20 +1,18 @@
-Dizilerini takip et, Kasa'yı istediğinde gizle ve izlediklerini Show Tracker'a gönder.
+Show Tracker ile senkron artık iki yönlü.
 
-## 0.18.0 ile gelenler
+## 0.18.1 ile gelenler
 
-- **Diziler sekmesi:** kitaplıktaki diziler TVmaze bölüm listesiyle karşılaştırılır. Sezon sezon durum, eksik bölümler, sıradaki bölümün tarihi ve yeni bölüm bildirimi. Yanlış eşleşen dizi elle aranabilir. TVmaze'e yalnız dizi adı gider ve bu istek Tor'dan geçmez.
-- **Kasa aç/kapa:** Ayarlar'dan kapatınca Kasa sekmesi ve kasaya taşıma seçenekleri gizlenir, açık kasa kilitlenir. Şifreli dosyalar silinmez.
-- **Show Tracker senkronu:** oynatıcıda izlediğin bölüm ve kaldığın yer bu bilgisayardaki Show Tracker uygulamasına bildirilir. Kasadaki videolar ve dosya yolları gönderilmez.
-
-Yeni özellikler Ayarlar'dan kapatılabilir.
+- **Show Tracker'dan okuma:** Diziler sekmesi izlenen bölüm sayısını gösterir, eksik satırlarda izlediklerin işaretlenir. Bunun için Show Tracker'ın güncel sürümü gerekir; eski sürümde bu bölüm sessizce atlanır.
+- **Kaldığın yerden devam:** Show Tracker'daki kayıt daha yeniyse oynatıcı oradan devam eder. Kasadaki videolar bu sistemin dışındadır.
+- **Düzeltmeler:** sonraki bölüme geçişte eski konumun bildirilmesi ve büyük harfli dizi adlarının eşleşmemesi giderildi.
 
 ## İndir
 
 | Sistem | Dosya |
 |---|---|
-| macOS Apple Silicon | `All-in-One-Downloader-0.18.0-arm64.dmg` |
-| macOS Intel | `All-in-One-Downloader-0.18.0-x64.dmg` |
-| Windows 10/11 64 bit | `All-in-One-Downloader-0.18.0-setup.exe` |
+| macOS Apple Silicon | `All-in-One-Downloader-0.18.1-arm64.dmg` |
+| macOS Intel | `All-in-One-Downloader-0.18.1-x64.dmg` |
+| Windows 10/11 64 bit | `All-in-One-Downloader-0.18.1-setup.exe` |
 
 Uygulama içindeki güncelleme denetimi açıksa yeni sürüm üstte bildirilir. Açılıştan yaklaşık 15 saniye sonra, ardından altı saatte bir kontrol edilir. Hemen kontrol etmek için Ayarlar → Uygulama → Güncellemeleri denetle kullanılabilir. Kurulum kullanıcı düğmeye bastığında başlar.
 

@@ -127,3 +127,9 @@ test('titles prefer library episode data and drop the extension', () => {
   assert.equal(reportTitle({ series: 'Dizi', season: 1, episode: 2, fileName: 'a.mp4' }), 'Dizi S01E02')
   assert.equal(reportTitle({ fileName: 'Mr. Robot S01E02.mkv' }), 'Mr. Robot S01E02')
 })
+
+test('series names match across case in both Turkish and English', () => {
+  const { showKey } = require('../electron/lib/shows')
+  assert.equal(showKey('THE MENTALIST'), showKey('The Mentalist'))
+  assert.equal(showKey('KIZILCIK ŞERBETİ'), showKey('Kızılcık Şerbeti'))
+})

@@ -128,6 +128,7 @@ interface Bridge {
   onTor(handler: (p: TorStatus) => void): () => void
   onUpdate(handler: (p: UpdateState) => void): () => void
   showsList(): Promise<Result<ShowSummary[]>>
+  showsSync(): Promise<Result<ShowSummary[]>>
   showsRefresh(): Promise<Result<{ shows: ShowSummary[]; failures: string[] }>>
   showsRematch(payload: { name: string; query: string }): Promise<Result<ShowSummary[]>>
   updateStatus(): Promise<Result<UpdateState>>
@@ -184,6 +185,7 @@ export const api = {
   torStatus: () => call(bridge.torStatus()),
   updateStatus: () => call(bridge.updateStatus()),
   showsList: () => call(bridge.showsList()),
+  showsSync: () => call(bridge.showsSync()),
   showsRefresh: () => call(bridge.showsRefresh()),
   showsRematch: (payload: { name: string; query: string }) => call(bridge.showsRematch(payload)),
   updateCheck: () => call(bridge.updateCheck()),

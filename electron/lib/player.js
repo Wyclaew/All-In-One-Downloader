@@ -31,6 +31,8 @@ const { ffmpegPath, ffprobePath, toolEnv } = require('./binaries')
 const { createTimingAnalyzer } = require('../player/timing')
 const store = require('./store')
 const { createShowTrackerBridge, reportTitle } = require('./show-tracker')
+const { createLibrarySync, isPulledEcho } = require('./show-tracker-sync')
+const { showKey } = require('./shows')
 
 const SCHEME = 'aiomedia'
 const PAGE = path.join(__dirname, '..', 'player', 'index.html')
@@ -1136,8 +1138,13 @@ function closeVaultWindows() {
 /* ipc                                                                         */
 /* -------------------------------------------------------------------------- */
 
+const showTrackerEnabled = () => store.getState().settings.showTrackerSync !== false
 const showTracker = createShowTrackerBridge({
-  enabled: () => store.getState().settings.showTrackerSync !== false,
+  enabled: showTrackerEnabled,
+  fetchImpl: (url, init) => fetch(url, init),
+})
+const showLibrary = createLibrarySync({
+  enabled: showTrackerEnabled,
   fetchImpl: (url, init) => fetch(url, init),
 })
 
@@ -1151,6 +1158,30 @@ function reportToShowTracker(session, playing) {
     duration: session.lastDuration,
     playing,
   })
+}
+
+/**
+ * Start a sitting from Show Tracker's record of this episode if it is the newer.
+ *
+ * A switch to the next episode keeps the session object, so what was reported for
+ * the last file is cleared here too. `pulledAt` holds back reports until playback
+ * leaves the position that came from Show Tracker. Vault sessions stop at the door.
+ */
+async function adoptShowProgress(session) {
+  session.lastSeconds = undefined
+  session.lastDuration = undefined
+  session.pulledAt = null
+  if (session.vault) return
+  const { key, file } = session
+  const record = store.getState().downloads.find((d) => d.filePath === file)
+  if (!record || !record.series || !Number.isInteger(record.season) || !Number.isInteger(record.episode)) return
+  await showLibrary.pull()
+  if (session.key !== key) return
+  const cached = store.getState().shows[showKey(record.series)]
+  const remote = showLibrary.episode([record.series, cached?.show?.name], record.season, record.episode)
+  if (remote) store.adoptProgress(key, remote)
+  const pulledWatched = !!remote && store.getState().watched[key] === remote.updatedAt
+  session.pulledAt = pulledWatched ? 0 : store.pulledPositionOf(key)
 }
 
 function sessionOf(event) {
@@ -1169,7 +1200,8 @@ function registerIpc() {
   ipcMain.handle('player:boot', async (event) => {
     const session = sessionOf(event)
     const settings = store.getState().settings
-    session.tracks = await listTracks(session)
+    const [tracks] = await Promise.all([listTracks(session), adoptShowProgress(session)])
+    session.tracks = tracks
     const next = neighbour(session, 1)
     const prev = neighbour(session, -1)
     return {
@@ -1204,13 +1236,13 @@ function registerIpc() {
 
   ipcMain.on('player:position', (event, { seconds, duration } = {}) => {
     const session = sessions.get(event.sender.id)
-    if (session) store.rememberPosition(session.key, Number(seconds), Number(duration))
-    if (session) {
-      session.lastSeconds = Number(seconds)
-      session.lastDuration = Number(duration)
-      reportToShowTracker(session, true)
-    }
     if (session && session.vault) require('./vault').touch()
+    if (!session || isPulledEcho(session.pulledAt, Number(seconds))) return
+    session.pulledAt = null
+    store.rememberPosition(session.key, Number(seconds), Number(duration))
+    session.lastSeconds = Number(seconds)
+    session.lastDuration = Number(duration)
+    reportToShowTracker(session, true)
   })
 
   ipcMain.handle('player:tracks', async (event) => {
@@ -1389,6 +1421,7 @@ module.exports = {
   open,
   openVault,
   closeVaultWindows,
+  showLibrary,
   // exported for the tests
   parseCues,
   decodeText,

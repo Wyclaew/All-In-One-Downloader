@@ -2931,3 +2931,4 @@ a {
 .show-season { margin-top: 8px; font-size: 13px; }
 .show-season summary { cursor: pointer; }
 .show-season ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+.show-watched { font-weight: 600; opacity: 0.72; }

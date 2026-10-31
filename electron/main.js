@@ -3,6 +3,7 @@
 const path = require('path')
 const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, Menu, powerMonitor, net, Notification } = require('electron')
 const { createShows, CHECK_INTERVAL_MS } = require('./lib/shows')
+const { LIBRARY_PULL_MS } = require('./lib/show-tracker-sync')
 
 const store = require('./lib/store')
 const probe = require('./lib/probe')
@@ -405,6 +406,8 @@ const shows = createShows({
   updateCache: (key, value) => store.commit((s) => { s.shows[key] = value }),
   fetchImpl: (url, init) => net.fetch(url, init),
   notify: (title, body) => { if (Notification.isSupported()) new Notification({ title, body }).show() },
+  getLibrary: (names) => player.showLibrary.episodes(names),
+  getWatched: () => store.getState().watched,
 })
 
 function refreshShows() {
@@ -752,7 +755,14 @@ function registerIpc() {
   })
 
   handle('shows:list', () => shows.overview())
-  handle('shows:refresh', () => shows.refresh({ force: true }))
+  handle('shows:sync', async () => {
+    await player.showLibrary.pull()
+    return shows.overview()
+  })
+  handle('shows:refresh', async () => {
+    await player.showLibrary.pull()
+    return shows.refresh({ force: true })
+  })
   handle('shows:rematch', (payload) => shows.rematch(payload))
 
   handle('settings:backup', () => { const file = store.backup(); shell.showItemInFolder(file); return { path: file } })
@@ -1145,6 +1155,8 @@ if (!app.requestSingleInstanceLock()) {
     updater.schedule()
     setTimeout(refreshShows, 30000)
     setInterval(refreshShows, CHECK_INTERVAL_MS).unref()
+    player.showLibrary.pull()
+    setInterval(() => player.showLibrary.pull(), LIBRARY_PULL_MS).unref()
     // Tor was left running last time: bring it back up so the proxy address in
     // settings keeps meaning something across a restart.
     tor.restoreIfWanted()

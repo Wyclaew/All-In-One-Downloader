@@ -1,4 +1,10 @@
-# Claude için güncel devir notu — 0.18.0
+# Claude için güncel devir notu — 0.18.1
+
+1 Kasım 2026. `electron/lib/show-tracker-sync.js` Show Tracker `GET /library` verisini
+çeker; en yeni `updatedAt` kazanır, kasa dışarıda. 297 test; sahte sunucuyla smoke.
+Gerçek Show Tracker ile birlikte henüz çalıştırılmadı. Alttaki 0.18.0 notu tarihçedir.
+
+## 0.18.0
 
 31 Ekim 2026. Yeni: `electron/lib/shows.js` (TVmaze bölüm takibi, Diziler görünümü),
 `electron/lib/show-tracker.js` (Show Tracker yerel köprüsüne `127.0.0.1:7423/progress`

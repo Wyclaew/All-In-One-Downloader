@@ -115,6 +115,7 @@ contextBridge.exposeInMainWorld('api', {
   onTor: (handler) => on('tor', handler),
   onUpdate: (handler) => on('update', handler),
   showsList: () => ipcRenderer.invoke('shows:list'),
+  showsSync: () => ipcRenderer.invoke('shows:sync'),
   showsRefresh: () => ipcRenderer.invoke('shows:refresh'),
   showsRematch: (payload) => ipcRenderer.invoke('shows:rematch', payload),
   updateStatus: () => ipcRenderer.invoke('update:status'),

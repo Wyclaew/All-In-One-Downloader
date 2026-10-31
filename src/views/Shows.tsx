@@ -29,6 +29,10 @@ export default function Shows({ onToast }: { onToast: (text: string, tone?: 'inf
       setShows(list)
       if (list.some((s) => !s.checked)) void refresh()
     })
+    // Silent on purpose: Show Tracker being closed is a normal state, not an error.
+    api.showsSync().then((list) => {
+      if (list) setShows(list)
+    })
   }, [refresh])
 
   if (shows && !shows.length) {
@@ -60,6 +64,7 @@ function ShowCard({ show, onChange }: { show: ShowSummary; onChange: (list: Show
   const [query, setQuery] = useState(show.query)
   const [busy, setBusy] = useState(false)
   const missing = show.seasons.reduce((sum, s) => sum + s.missing.length, 0)
+  const watchedLabel = show.total ? `İzlenen ${show.watched}/${show.total}` : `İzlenen ${show.watched}`
 
   async function rematch() {
     setBusy(true)
@@ -80,6 +85,7 @@ function ShowCard({ show, onChange }: { show: ShowSummary; onChange: (list: Show
               ? `${show.show?.name} · ${show.owned} bölüm var · ${missing ? `${missing} eksik` : 'eksik yok'}`
               : show.checked ? "TVmaze'de bulunamadı" : 'Henüz kontrol edilmedi'}
             {show.unnumbered ? ` · ${show.unnumbered} numarasız video` : ''}
+            {show.watched ? ` · ${watchedLabel}` : ''}
           </p>
           {show.next ? (
             <p className="show-meta">
@@ -101,12 +107,14 @@ function ShowCard({ show, onChange }: { show: ShowSummary; onChange: (list: Show
         <details key={season.season} className="show-season">
           <summary>
             {season.season}. sezon · {season.have}/{season.total}
+            {season.watched ? ` · İzlenen ${season.watched}/${season.total}` : ''}
           </summary>
           {season.missing.length ? (
             <ul>
               {season.missing.map((e) => (
                 <li key={e.episode}>
                   {code(season.season, e.episode)} · {e.name || 'Adsız bölüm'} · {e.airdate}
+                  {e.watched ? <span className="show-watched"> · izlendi</span> : null}
                 </li>
               ))}
             </ul>

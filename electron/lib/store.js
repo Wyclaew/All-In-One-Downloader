@@ -10,6 +10,7 @@ const { atomicWrite, readJson, uid } = require('./util')
 const { detectBrowsers } = require('./browsers')
 const libraryBackup = require('./library-backup')
 const cookieFiles = require('./cookie-files')
+const { shouldAdopt, MIN_POSITION_SECONDS, END_MARGIN_SECONDS } = require('./show-tracker-sync')
 
 const STATE_VERSION = 1
 
@@ -363,6 +364,15 @@ function rememberHostProfile(host, data) {
 
 const MAX_POSITIONS = 500
 
+function capPositions(s) {
+  const keys = Object.keys(s.positions)
+  if (keys.length <= MAX_POSITIONS) return
+  keys
+    .sort((a, b) => (s.positions[a].seen || 0) - (s.positions[b].seen || 0))
+    .slice(0, keys.length - MAX_POSITIONS)
+    .forEach((stale) => delete s.positions[stale])
+}
+
 /**
  * Where a video was last left off.
  *
@@ -372,8 +382,8 @@ const MAX_POSITIONS = 500
  * offering nothing.
  */
 function rememberPosition(key, seconds, duration) {
-  if (!key || !Number.isFinite(seconds) || seconds < 20) return
-  if (duration && seconds > duration - 25) {
+  if (!key || !Number.isFinite(seconds) || seconds < MIN_POSITION_SECONDS) return
+  if (duration && seconds > duration - END_MARGIN_SECONDS) {
     commit((s) => {
       delete s.positions[key]
       // Finished is worth remembering too: the home page marks it, the way a
@@ -387,14 +397,42 @@ function rememberPosition(key, seconds, duration) {
     // Rewatching something takes it off the finished list until it is finished again.
     delete s.watched[key]
     s.positions[key] = { at: Math.round(seconds), duration: Math.round(duration || 0), seen: Date.now() }
-    const keys = Object.keys(s.positions)
-    if (keys.length > MAX_POSITIONS) {
-      keys
-        .sort((a, b) => (s.positions[a].seen || 0) - (s.positions[b].seen || 0))
-        .slice(0, keys.length - MAX_POSITIONS)
-        .forEach((stale) => delete s.positions[stale])
-    }
+    capPositions(s)
   })
+}
+
+/**
+ * Take Show Tracker's record of a file when it is newer than ours.
+ *
+ * The record keeps Show Tracker's own time, so taking it twice changes nothing
+ * and anything played here afterwards outranks it. A position stays marked as
+ * pulled until real playback replaces it, which is what stops it being reported
+ * straight back. Vault entries have no part in this.
+ */
+function adoptProgress(key, remote) {
+  if (!key || key.startsWith('vault:')) return false
+  const local = { seen: state.positions[key]?.seen, watchedAt: state.watched[key] }
+  const outcome = shouldAdopt(local, remote)
+  if (!outcome) return false
+  commit((s) => {
+    delete s.positions[key]
+    delete s.watched[key]
+    if (outcome === 'watched') {
+      s.watched[key] = remote.updatedAt
+      pruneByAge(s.watched)
+      return
+    }
+    const at = Math.round(remote.positionSeconds)
+    s.positions[key] = { at, duration: Math.round(remote.durationSeconds || 0), seen: remote.updatedAt, pulled: true }
+    capPositions(s)
+  })
+  return true
+}
+
+/** The saved position if it came from Show Tracker and has not been played on since. */
+function pulledPositionOf(key) {
+  const entry = key ? state.positions[key] : null
+  return entry && entry.pulled ? entry.at : null
 }
 
 function pruneByAge(map) {
@@ -501,6 +539,8 @@ module.exports = {
   ensureDownloadDir,
   rememberPosition,
   positionOf,
+  adoptProgress,
+  pulledPositionOf,
   rememberDelay,
   delayOf,
   forgetFile,

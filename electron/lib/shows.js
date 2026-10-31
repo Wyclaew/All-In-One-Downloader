@@ -13,7 +13,8 @@ const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 const MAX_NAME = 160
 const API = 'https://api.tvmaze.com/singlesearch/shows'
 
-const showKey = (name) => String(name || '').normalize('NFKC').toLocaleLowerCase('tr').replace(/\s+/g, ' ').trim()
+// Turkish casing turns I into ı, so fold ı to i: an English title in capitals must still match.
+const showKey = (name) => String(name || '').normalize('NFKC').toLocaleLowerCase('tr').replace(/ı/g, 'i').replace(/\s+/g, ' ').trim()
 const episodeKey = (season, episode) => `${season}:${episode}`
 
 function localDate(ms) {
@@ -46,43 +47,59 @@ function parseShow(raw) {
   }
 }
 
-function createShows({ getDownloads, getCache, updateCache, fetchImpl, now = Date.now, notify = () => {} }) {
+function createShows({ getDownloads, getCache, updateCache, fetchImpl, now = Date.now, notify = () => {}, getLibrary = () => null, getWatched = () => ({}) }) {
   /** Series in the library, by key, with the episodes actually on disk. */
   function librarySeries() {
     const series = new Map()
+    const watched = getWatched()
     for (const d of getDownloads()) {
       const name = validName(d.series)
       if (!name || d.status !== 'done' || d.missing) continue
       const key = showKey(name)
-      if (!series.has(key)) series.set(key, { name, owned: new Set(), unnumbered: 0 })
+      if (!series.has(key)) series.set(key, { name, owned: new Set(), finished: new Set(), unnumbered: 0 })
       const entry = series.get(key)
-      if (Number.isInteger(d.season) && Number.isInteger(d.episode)) entry.owned.add(episodeKey(d.season, d.episode))
-      else entry.unnumbered += 1
+      if (Number.isInteger(d.season) && Number.isInteger(d.episode)) {
+        entry.owned.add(episodeKey(d.season, d.episode))
+        if (watched[`file:${d.filePath}`]) entry.finished.add(episodeKey(d.season, d.episode))
+      } else entry.unnumbered += 1
     }
     return series
   }
 
-  function summarize({ name, owned, unnumbered }, cached, today) {
-    const base = { key: showKey(name), name, unnumbered, owned: owned.size, query: cached?.query || name }
+  /** Finished here, or marked watched in Show Tracker under either of the show's names. */
+  function watchedEpisodes({ name, finished }, cached) {
+    const remote = getLibrary([name, cached?.show?.name]) || new Map()
+    return new Set([...finished, ...[...remote].filter(([, e]) => e.watched).map(([key]) => key)])
+  }
+
+  function summarize(entry, cached, today) {
+    const { name, owned, unnumbered } = entry
+    const watched = watchedEpisodes(entry, cached)
+    const base = { key: showKey(name), name, unnumbered, owned: owned.size, query: cached?.query || name, watched: watched.size, total: 0 }
     if (!cached || !cached.show) return { ...base, matched: false, checked: !!cached, seasons: [], next: null }
     const seasons = new Map()
     let next = null
     for (const e of cached.show.episodes) {
       const have = owned.has(episodeKey(e.season, e.episode))
       const aired = !!e.airdate && e.airdate <= today
-      if (!seasons.has(e.season)) seasons.set(e.season, { season: e.season, total: 0, have: 0, missing: [] })
+      const seen = watched.has(episodeKey(e.season, e.episode))
+      if (!seasons.has(e.season)) seasons.set(e.season, { season: e.season, total: 0, have: 0, watched: 0, missing: [] })
       const season = seasons.get(e.season)
       if (aired || have) season.total += 1
+      if ((aired || have) && seen) season.watched += 1
       if (have) season.have += 1
-      else if (aired) season.missing.push({ episode: e.episode, name: e.name, airdate: e.airdate })
+      else if (aired) season.missing.push({ episode: e.episode, name: e.name, airdate: e.airdate, watched: seen })
       if (!aired && e.airdate && (!next || e.airdate < next.airdate)) next = e
     }
+    const list = [...seasons.values()].sort((a, b) => a.season - b.season)
     return {
       ...base,
+      watched: list.reduce((sum, s) => sum + s.watched, 0),
+      total: list.reduce((sum, s) => sum + s.total, 0),
       matched: true,
       checked: true,
       show: { id: cached.show.id, name: cached.show.name, status: cached.show.status },
-      seasons: [...seasons.values()].sort((a, b) => a.season - b.season),
+      seasons: list,
       next,
     }
   }
@@ -153,4 +170,4 @@ function createShows({ getDownloads, getCache, updateCache, fetchImpl, now = Dat
   return { overview, refresh, rematch, CHECK_INTERVAL_MS }
 }
 
-module.exports = { createShows, showKey, parseShow, CHECK_INTERVAL_MS }
+module.exports = { createShows, showKey, episodeKey, validName, parseShow, CHECK_INTERVAL_MS }

@@ -223,6 +223,8 @@ export interface ShowEpisode {
   episode: number
   name: string
   airdate: string | null
+  /** Marked watched in Show Tracker, or finished here. */
+  watched?: boolean
 }
 
 export interface ShowSummary {
@@ -233,8 +235,12 @@ export interface ShowSummary {
   unnumbered: number
   matched: boolean
   checked: boolean
+  /** Episodes watched, here or in Show Tracker. */
+  watched: number
+  /** Episodes that have aired or are on disk; 0 when TVmaze does not know the show. */
+  total: number
   show?: { id: number; name: string; status: string }
-  seasons: { season: number; total: number; have: number; missing: ShowEpisode[] }[]
+  seasons: { season: number; total: number; have: number; watched: number; missing: ShowEpisode[] }[]
   next: (ShowEpisode & { season: number }) | null
 }
 

@@ -1,4 +1,4 @@
-## 0.18.0 — ses ve aktarım düzeltmeleri
+## 0.18.1 — iki yönlü Show Tracker senkronu
 
 Türkçe ve İngilizce ses seçimleri artık sıkıdır; istenen dil doğrulanamazsa
 başka ses indirmek yerine açık hata gösterilir. LANGUAGE etiketi olmayan ama
