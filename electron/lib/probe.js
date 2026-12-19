@@ -66,6 +66,7 @@ function runJsonOnce(url, extraArgs, settings, trackKey = null) {
       if (err.length > 200000) err = err.slice(-100000)
     })
     const timer = setTimeout(() => { killed = true; child.kill('SIGKILL') }, 65000)
+    timer.unref?.()
     const abort = () => { killed = true; child.kill() }
     if (settings.signal?.aborted) abort()
     else settings.signal?.addEventListener('abort', abort, { once: true })
@@ -814,7 +815,7 @@ function enrich(sourceId, settingsOverride = null, { force = false } = {}) {
   if (existing && !existing.controller.signal.aborted) return existing.promise
   if (existing) metadataJobs.delete(sourceId)
   const source = store.findSource(sourceId)
-  if (!source || (source.status !== 'ready' && force)) return Promise.resolve(false)
+  if (!source || source.status !== 'ready') return Promise.resolve(false)
   const base = settingsOverride || store.getState().settings
   const limit = Math.min(200, Math.max(0, Number(base.enrichLimit) || 0))
   const pending = store.itemsOfSource(sourceId).filter((i) => i.url && (force || needsMetadata(i)))
@@ -825,6 +826,7 @@ function enrich(sourceId, settingsOverride = null, { force = false } = {}) {
   metadataJobs.set(sourceId, job)
   job.promise = (async () => {
     const timeout = setTimeout(() => controller.abort(), 180000)
+    timeout.unref?.()
     let cursor = 0, finished = 0
     store.commit(() => { source.enriching = pending.length; diagnostics.addEvent(source, 'metadata', `${pending.length} medya bilgisi inceleniyor`) })
     try {
@@ -921,7 +923,7 @@ function cancelProbe(sourceId) {
   controllers.delete(sourceId)
   const child = running.get(sourceId)
   if (child) {
-    child.kill()
+    try { child.kill() } catch { /* already gone */ }
     running.delete(sourceId)
   }
 }

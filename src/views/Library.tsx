@@ -1,5 +1,5 @@
 import AudioSelect, { type AudioChoice } from '../components/AudioSelect'
-import { type ReactNode, useMemo, useState } from 'react'
+import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import * as fmt from '../format'
 import { describe } from '../quality'
@@ -65,13 +65,13 @@ export default function Library({
   }, [state.categories])
 
   const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase()
+    const needle = query.trim().toLocaleLowerCase('tr')
     return downloads.filter((d) => {
       if (category === '__none__' && d.categoryId) return false
       if (category && category !== '__none__' && d.categoryId !== category) return false
       if (!needle) return true
       const cat = d.categoryId ? categoryById.get(d.categoryId)?.name || '' : ''
-      return `${d.title} ${d.site} ${d.series || ''} ${cat}`.toLowerCase().includes(needle)
+      return `${d.title} ${d.site} ${d.series || ''} ${cat}`.toLocaleLowerCase('tr').includes(needle)
     })
   }, [downloads, query, category, categoryById])
 
@@ -407,6 +407,9 @@ function Row({
   onToVault: (d: Download) => void
 }) {
   const [retryAudio, setRetryAudio] = useState<AudioChoice>((d.preferredAudioLanguage || 'auto') as AudioChoice)
+  useEffect(() => {
+    setRetryAudio((d.preferredAudioLanguage || 'auto') as AudioChoice)
+  }, [d.preferredAudioLanguage])
   const category = d.categoryId ? categoryById.get(d.categoryId) : null
   const running = d.status === 'running'
   const paused = d.status === 'paused'

@@ -368,10 +368,10 @@ var RE = new RegExp('https?:(?:\\\\\\\\?/){2}[^\\\\s"\\'<>]+\\\\.(?:m3u8|mpd|mp4
 
 function scan(text, why) {
   if (typeof text !== 'string' || text.length < 12 || text.length > 400000) return;
-  var found = text.replace(/\\\//g, '/').match(RE);
+  var found = text.replace(/\\\\\\//g, '/').match(RE);
   if (!found) return;
   for (var i = 0; i < found.length && i < 8; i += 1) {
-    var url = found[i].replace(/[",';)\]}]+$/, '');
+    var url = found[i].replace(/[",';)\\]}]+$/, '');
     if (seen[url]) continue;
     seen[url] = 1;
     AIO.found(url);
@@ -717,6 +717,29 @@ const BUILTINS = [
  * folder useless as a place to keep your own work. The stamp carries a version so
  * a later release can add a recipe without overwriting anything.
  */
+const BUILTINS_VERSION = 'v5'
+
+function upgradeDecoderWatchFile(target) {
+  let current = ''
+  try {
+    current = fs.readFileSync(target, 'utf8')
+  } catch {
+    return
+  }
+  let upgraded = current
+  const brokenUnescape = "text.replace(/\\//g, '/')"
+  const fixedUnescape = "text.replace(/\\\\\\//g, '/')"
+  if (upgraded.includes(brokenUnescape)) {
+    upgraded = upgraded.replaceAll(brokenUnescape, fixedUnescape)
+  }
+  const brokenTrim = "found[i].replace(/[\",';)]}]+$/, '')"
+  const fixedTrim = "found[i].replace(/[\",';)\\]}]+$/, '')"
+  if (upgraded.includes(brokenTrim)) {
+    upgraded = upgraded.replaceAll(brokenTrim, fixedTrim)
+  }
+  if (upgraded !== current) fs.writeFileSync(target, upgraded, 'utf8')
+}
+
 function ensureBuiltins() {
   const stamp = path.join(dir(), '.builtins')
   try {
@@ -727,12 +750,16 @@ function ensureBuiltins() {
     } catch {
       /* first run */
     }
-    if (seen === 'v4') return
+    if (seen === BUILTINS_VERSION) return
     for (const [name, source] of BUILTINS) {
       const target = path.join(dir(), name)
-      if (!fs.existsSync(target)) fs.writeFileSync(target, source, 'utf8')
+      if (!fs.existsSync(target)) {
+        fs.writeFileSync(target, source, 'utf8')
+      } else if (name === '01-kod-cozuculeri-dinle.user.js') {
+        upgradeDecoderWatchFile(target)
+      }
     }
-    fs.writeFileSync(stamp, 'v4\n', 'utf8')
+    fs.writeFileSync(stamp, `${BUILTINS_VERSION}\n`, 'utf8')
   } catch (err) {
     console.error('[userscripts] hazır script yazılamadı', err)
   }

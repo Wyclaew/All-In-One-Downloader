@@ -16,7 +16,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const zlib = require('zlib')
-const { execFile } = require('child_process')
+const { spawn, execFile } = require('child_process')
 const { toolEnv, ffmpegPath, locate } = require('./binaries')
 
 const API = 'https://api.opensubtitles.com/api/v1'
@@ -156,11 +156,12 @@ function headers(apiKey) {
   }
 }
 
-async function request(url, apiKey, init = {}) {
+async function request(url, apiKey, init = {}, signal = null) {
   const controller = new AbortController()
+  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
   const timer = setTimeout(() => controller.abort(), 20000)
   try {
-    const res = await fetch(url, { ...init, headers: headers(apiKey), signal: controller.signal })
+    const res = await fetch(url, { ...init, headers: headers(apiKey), signal: combined })
     const text = await res.text()
     let json = null
     try {
@@ -309,14 +310,14 @@ function rate(hit) {
 }
 
 /** Resolve a file_id to bytes. */
-async function fetchSubtitle(fileId, apiKey) {
+async function fetchSubtitle(fileId, apiKey, signal = null) {
   const json = await request(`${API}/download`, apiKey, {
     method: 'POST',
     body: JSON.stringify({ file_id: fileId }),
-  })
+  }, signal)
   if (!json || !json.link) throw new Error('Sağlayıcı indirme bağlantısı vermedi.')
 
-  const res = await fetch(json.link, { headers: { 'User-Agent': APP_UA } })
+  const res = await fetch(json.link, { headers: { 'User-Agent': APP_UA }, signal })
   if (!res.ok) throw new Error(`Altyazı indirilemedi (${res.status}).`)
   let buffer = Buffer.from(await res.arrayBuffer())
 
@@ -378,8 +379,9 @@ function ffsubsyncPath() {
  * Align a subtitle to the film's audio. Only worth doing when the subtitle was
  * not a hash match; ffsubsync is optional and absent by default.
  */
-function syncToAudio(videoPath, srtPath) {
+function syncToAudio(videoPath, srtPath, signal = null) {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve({ ok: false, reason: 'aborted' })
     const bin = ffsubsyncPath()
     if (!bin) return resolve({ ok: false, reason: 'missing' })
 
@@ -387,8 +389,12 @@ function syncToAudio(videoPath, srtPath) {
     execFile(
       bin,
       [videoPath, '-i', srtPath, '-o', out],
-      { env: toolEnv(), timeout: 300000, windowsHide: true },
+      { env: toolEnv(), timeout: 300000, windowsHide: true, signal },
       (err) => {
+        if (signal?.aborted) {
+          try { fs.rmSync(out, { force: true }) } catch {}
+          return resolve({ ok: false, reason: 'aborted' })
+        }
         if (err) return resolve({ ok: false, reason: 'failed' })
         try {
           fs.renameSync(out, srtPath)
@@ -401,14 +407,15 @@ function syncToAudio(videoPath, srtPath) {
   })
 }
 
-function probeStreams(videoPath) {
+function probeStreams(videoPath, signal = null) {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(null)
     const bin = require('./binaries').ffprobePath()
     if (!bin) return resolve(null)
     execFile(
       bin,
       ['-v', 'quiet', '-print_format', 'json', '-show_streams', videoPath],
-      { env: toolEnv(), timeout: 30000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+      { env: toolEnv(), timeout: 30000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, signal },
       (err, out) => {
         if (err) return resolve(null)
         try {
@@ -441,7 +448,8 @@ const iso3 = (lang) => {
  * The streams are copied, never re-encoded, so this takes seconds and the
  * picture is untouched.
  */
-async function embedMany(videoPath, subs) {
+async function embedMany(videoPath, subs, { signal = null, onHandle = null } = {}) {
+  if (signal?.aborted) return { ok: false, reason: 'aborted', embedded: [] }
   const bin = ffmpegPath()
   if (!bin || !subs.length) return { ok: false, reason: 'missing', embedded: [] }
 
@@ -452,7 +460,8 @@ async function embedMany(videoPath, subs) {
     return { ok: false, reason: 'container', embedded: [] }
   }
 
-  const streams = (await probeStreams(videoPath)) || []
+  const streams = (await probeStreams(videoPath, signal)) || []
+  if (signal?.aborted) return { ok: false, reason: 'aborted', embedded: [] }
   const existing = streams.filter((st) => st.codec_type === 'subtitle')
   const have = new Set(existing.map((st) => String((st.tags && st.tags.language) || '').toLowerCase()))
   const todo = subs.filter((sub) => sub.path && fs.existsSync(sub.path) && !have.has(iso3(sub.lang)))
@@ -471,11 +480,46 @@ async function embedMany(videoPath, subs) {
   args.push(temp)
 
   const ok = await new Promise((resolve) => {
-    execFile(bin, args, { env: toolEnv(), timeout: 900000, windowsHide: true }, (err) => resolve(!err))
+    let settled = false
+    let killTimer = null
+    let child
+    try {
+      child = spawn(bin, args, { env: toolEnv(), windowsHide: true })
+    } catch {
+      return resolve(false)
+    }
+    onHandle?.(child)
+    const stop = (sig) => {
+      try {
+        child.kill(process.platform === 'win32' ? undefined : sig)
+      } catch {
+        /* already exited */
+      }
+    }
+    const onAbort = () => {
+      stop('SIGTERM')
+      clearTimeout(killTimer)
+      killTimer = setTimeout(() => stop('SIGKILL'), 1500)
+      killTimer.unref?.()
+    }
+    const timeout = setTimeout(() => onAbort(), 900000)
+    timeout.unref?.()
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      clearTimeout(killTimer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(value)
+    }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
+    child.on('error', () => finish(false))
+    child.on('close', (code) => finish(!signal?.aborted && code === 0))
   })
-  if (!ok || !fs.existsSync(temp) || fs.statSync(temp).size < fs.statSync(videoPath).size * 0.9) {
+  if (signal?.aborted || !ok || !fs.existsSync(temp) || fs.statSync(temp).size < fs.statSync(videoPath).size * 0.9) {
     fs.rmSync(temp, { force: true })
-    return { ok: false, reason: 'failed', embedded: [] }
+    return { ok: false, reason: signal?.aborted ? 'aborted' : 'failed', embedded: [] }
   }
   try {
     fs.renameSync(temp, videoPath)
@@ -492,23 +536,26 @@ async function embedMany(videoPath, subs) {
  * Download a chosen subtitle, put it beside the video, optionally align it to
  * the audio and optionally mux it in.
  */
-async function apply({ videoPath, fileId, language, apiKey, sync, embedTrack, hashMatch }) {
-  const { buffer } = await fetchSubtitle(fileId, apiKey)
+async function apply({ videoPath, fileId, language, apiKey, sync, embedTrack, hashMatch, signal = null, onHandle = null }) {
+  if (signal?.aborted) throw Object.assign(new Error('Aktarım durduruldu.'), { code: 'ABORTED' })
+  const { buffer } = await fetchSubtitle(fileId, apiKey, signal)
+  if (signal?.aborted) throw Object.assign(new Error('Aktarım durduruldu.'), { code: 'ABORTED' })
 
+  const safeId = String(fileId ?? 'sub').replace(/[^A-Za-z0-9_-]/g, '') || 'sub'
   const target = videoPath
     ? subtitlePathFor(videoPath, language)
-    : path.join(os.tmpdir(), `subtitle-${fileId}.srt`)
+    : path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'aio-sub-')), `subtitle-${safeId}.srt`)
   // Stored as UTF-8 whatever it arrived as: ffmpeg refuses a Windows code page
   // SRT outright, and that refusal was quietly costing us the embed.
-  fs.writeFileSync(target, decodeText(buffer), 'utf8')
+  fs.writeFileSync(target, decodeText(buffer), { encoding: 'utf8', mode: 0o600 })
 
   const outcome = { path: target, synced: false, embedded: false, notes: [] }
 
   // A hash match was authored for this exact file; re-aligning it can only hurt.
-  if (sync && videoPath && !hashMatch) {
-    const result = await syncToAudio(videoPath, target)
+  if (sync && videoPath && !hashMatch && !signal?.aborted) {
+    const result = await syncToAudio(videoPath, target, signal)
     outcome.synced = result.ok
-    if (!result.ok) {
+    if (!result.ok && result.reason !== 'aborted') {
       outcome.notes.push(
         result.reason === 'missing'
           ? 'ffsubsync kurulu değil, hizalama atlandı (pip install ffsubsync).'
@@ -523,13 +570,13 @@ async function apply({ videoPath, fileId, language, apiKey, sync, embedTrack, ha
   // player looks first, and it keeps the download folder free of loose .srt and
   // .vtt files. The copy we kept is dropped once it is inside the video, or our
   // own player would list the same subtitle twice.
-  if (embedTrack !== false && videoPath) {
-    const result = await embedMany(videoPath, [{ path: target, lang: language }])
+  if (embedTrack !== false && videoPath && !signal?.aborted) {
+    const result = await embedMany(videoPath, [{ path: target, lang: language }], { signal, onHandle })
     outcome.embedded = result.ok
     if (result.ok) {
       fs.rmSync(target, { force: true })
       outcome.path = null
-    } else {
+    } else if (result.reason !== 'aborted') {
       outcome.notes.push('Videoya gömülemedi; altyazı uygulamanın kendi klasöründe saklanıyor ve oynatıcıda görünüyor.')
     }
   }

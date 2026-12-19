@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { QUALITY_OPTIONS } from '../quality'
 import { T } from '../strings'
@@ -24,15 +24,36 @@ interface Props {
 }
 
 export default function Settings({ settings, tools, vaultExists, onRefreshTools, onToast }: Props) {
+  const patch = (next: Partial<SettingsShape>) => api.updateSettings(next)
+
   const [updating, setUpdating] = useState(false)
-  const [template, setTemplate] = useState(settings.filenameTemplate)
-  const [rate, setRate] = useState(settings.rateLimit)
-  const [subLangs, setSubLangs] = useState(settings.subLangs)
+  const [template, setTemplate, commitTemplate] = useSyncedDraft(
+    settings.filenameTemplate,
+    (filenameTemplate) => patch({ filenameTemplate }),
+    (raw) => raw.trim() || '%(title).120B.%(ext)s'
+  )
+  const [rate, setRate, commitRate] = useSyncedDraft(settings.rateLimit, (rateLimit) => patch({ rateLimit }))
+  const [subLangs, setSubLangs, commitSubLangs] = useSyncedDraft(
+    settings.subLangs,
+    (subLangs) => patch({ subLangs }),
+    (raw) => raw.trim() || 'tr,en'
+  )
   const [browsers, setBrowsers] = useState<BrowserOption[] | null>(null)
-  const [apiKey, setApiKey] = useState(settings.subtitleApiKey)
-  const [subtitleLangs, setSubtitleLangs] = useState(settings.subtitleLangs)
+  const [apiKey, setApiKey, commitApiKey] = useSyncedDraft(
+    settings.subtitleApiKey,
+    (subtitleApiKey) => patch({ subtitleApiKey })
+  )
+  const [subtitleLangs, setSubtitleLangs, commitSubtitleLangs] = useSyncedDraft(
+    settings.subtitleLangs,
+    (subtitleLangs) => patch({ subtitleLangs }),
+    (raw) => raw.trim() || 'tr,en'
+  )
   const [subsTools, setSubsTools] = useState<{ ffsubsync: boolean } | null>(null)
-  const [blockedHosts, setBlockedHosts] = useState(settings.extraBlockedHosts)
+  const [blockedHosts, setBlockedHosts, commitBlockedHosts] = useSyncedDraft(
+    settings.extraBlockedHosts,
+    (extraBlockedHosts) => patch({ extraBlockedHosts }),
+    (raw) => raw
+  )
   const [proxyUrl, setProxyUrl] = useState(settings.proxyUrl || '')
   const [checking, setChecking] = useState(false)
   const [proxyResult, setProxyResult] = useState<string | null>(null)
@@ -70,7 +91,6 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
     }
   }, [])
 
-  const patch = (next: Partial<SettingsShape>) => api.updateSettings(next)
   const managedTorSelected = !proxyUrl.trim() || /^socks(?:5h?)?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):906[1-5]\/?$/i.test(proxyUrl.trim())
 
   const updateEngine = async () => {
@@ -104,7 +124,13 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
             value={template}
             spellCheck={false}
             onChange={(e) => setTemplate(e.target.value)}
-            onBlur={() => patch({ filenameTemplate: template.trim() || '%(title).120B.%(ext)s' })}
+            onBlur={commitTemplate}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void commitTemplate()
+              }
+            }}
           />
         </Row>
       </Section>
@@ -160,7 +186,13 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
             placeholder="sınırsız"
             spellCheck={false}
             onChange={(e) => setRate(e.target.value)}
-            onBlur={() => patch({ rateLimit: rate.trim() })}
+            onBlur={commitRate}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void commitRate()
+              }
+            }}
           />
         </Row>
 
@@ -268,7 +300,13 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
               value={subLangs}
               spellCheck={false}
               onChange={(e) => setSubLangs(e.target.value)}
-              onBlur={() => patch({ subLangs: subLangs.trim() || 'tr,en' })}
+              onBlur={commitSubLangs}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void commitSubLangs()
+                }
+              }}
             />
           </Row>
         ) : null}
@@ -312,7 +350,19 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
                 aria-label="Vekil sunucu adresi"
                 autoComplete="off"
                 onChange={(e) => setProxyUrl(e.target.value)}
-                onBlur={() => patch({ proxyUrl: proxyUrl.trim() })}
+                onBlur={() => {
+                  const next = proxyUrl.trim()
+                  setProxyUrl(next)
+                  if (next !== (settings.proxyUrl || '')) patch({ proxyUrl: next })
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    const next = proxyUrl.trim()
+                    setProxyUrl(next)
+                    if (next !== (settings.proxyUrl || '')) patch({ proxyUrl: next })
+                  }
+                }}
               />
               <Btn
                 size="sm"
@@ -534,7 +584,13 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
               placeholder={'ornek-reklam.com\nbaska-reklam.net'}
               style={{ resize: 'vertical', paddingTop: 7, paddingBottom: 7, lineHeight: 1.5 }}
               onChange={(e) => setBlockedHosts(e.target.value)}
-              onBlur={() => patch({ extraBlockedHosts: blockedHosts })}
+              onBlur={commitBlockedHosts}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault()
+                  void commitBlockedHosts()
+                }
+              }}
             />
           </div>
         </Row>
@@ -563,7 +619,13 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
             spellCheck={false}
             placeholder="opensubtitles.com API key"
             onChange={(e) => setApiKey(e.target.value)}
-            onBlur={() => patch({ subtitleApiKey: apiKey.trim() })}
+            onBlur={commitApiKey}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void commitApiKey()
+              }
+            }}
           />
         </Row>
 
@@ -574,7 +636,13 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
             value={subtitleLangs}
             spellCheck={false}
             onChange={(e) => setSubtitleLangs(e.target.value)}
-            onBlur={() => patch({ subtitleLangs: subtitleLangs.trim() || 'tr,en' })}
+            onBlur={commitSubtitleLangs}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void commitSubtitleLangs()
+              }
+            }}
           />
         </Row>
 
@@ -739,8 +807,9 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
             size="sm"
             variant="ghost"
             className="danger"
-            onClick={() => {
-              api.resetSettings().then(() => onToast('Ayarlar sıfırlandı.', 'ok'))
+            onClick={async () => {
+              const res = await api.resetSettings()
+              if (res) onToast('Ayarlar sıfırlandı.', 'ok')
             }}
           >
             {T.settings.reset}
@@ -752,6 +821,33 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
 }
 
 /* -------------------------------------------------------------------------- */
+
+function useSyncedDraft(
+  propValue: string,
+  onCommit: (next: string) => Promise<unknown>,
+  normalize: (raw: string) => string = (raw) => raw.trim()
+) {
+  const [value, setValue] = useState(propValue)
+  const committedRef = useRef(propValue)
+  const propRef = useRef(propValue)
+  propRef.current = propValue
+
+  useEffect(() => {
+    setValue(propValue)
+    committedRef.current = propValue
+  }, [propValue])
+
+  const commit = async () => {
+    const next = normalize(value)
+    setValue(next)
+    if (next === committedRef.current) return
+    committedRef.current = next
+    const res = await onCommit(next)
+    if (!res) committedRef.current = propRef.current
+  }
+
+  return [value, setValue, commit] as const
+}
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -949,6 +1045,15 @@ function TokenField({
   onSaved: (u: UpdateState) => void
 }) {
   const [value, setValue] = useState('')
+  const save = async () => {
+    if (!value.trim()) return
+    const res = await api.updateSetToken(value)
+    setValue('')
+    if (res) {
+      onSaved(res)
+      onToast('GitHub anahtarı şifreli olarak kaydedildi.', 'ok')
+    }
+  }
   return (
     <div className="set-inline">
       <input
@@ -958,18 +1063,17 @@ function TokenField({
         spellCheck={false}
         placeholder={has ? 'GitHub anahtarı kayıtlı (değiştirmek için yenisini yaz)' : 'Gizli depo için GitHub anahtarı (isteğe bağlı)'}
         onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && value.trim()) {
+            e.preventDefault()
+            void save()
+          }
+        }}
       />
       <Btn
         size="sm"
         disabled={!value.trim()}
-        onClick={async () => {
-          const res = await api.updateSetToken(value)
-          setValue('')
-          if (res) {
-            onSaved(res)
-            onToast('GitHub anahtarı şifreli olarak kaydedildi.', 'ok')
-          }
-        }}
+        onClick={save}
       >
         Kaydet
       </Btn>

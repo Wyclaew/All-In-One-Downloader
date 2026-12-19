@@ -133,3 +133,50 @@ test('series names match across case in both Turkish and English', () => {
   assert.equal(showKey('THE MENTALIST'), showKey('The Mentalist'))
   assert.equal(showKey('KIZILCIK ŞERBETİ'), showKey('Kızılcık Şerbeti'))
 })
+
+test('watched lookup matches across NFD and NFC filePath differences and skips empty future season buckets while keeping next', () => {
+  const nfcFile = '/tmp/İçerde Şey S01E01.mp4'.normalize('NFC')
+  const nfdFile = '/tmp/İçerde Şey S01E02.mp4'.normalize('NFD')
+  assert.notEqual(nfcFile.normalize('NFD'), nfcFile)
+
+  const { showKey } = require('../electron/lib/shows')
+  const cache = {
+    [showKey('İçerde Şey')]: {
+      query: 'İçerde Şey',
+      fetchedAt: NOW,
+      seenThrough: '2026-10-30',
+      show: {
+        id: 99,
+        name: 'İçerde Şey',
+        status: 'Running',
+        episodes: [
+          { season: 1, episode: 1, name: 'Bir', airdate: '2026-10-01' },
+          { season: 1, episode: 2, name: 'İki', airdate: '2026-10-08' },
+          { season: 2, episode: 1, name: 'Gelecek Sezon', airdate: '2026-12-15' },
+        ],
+      },
+    },
+  }
+
+  const shows = createShows({
+    getDownloads: () => [
+      { series: 'İçerde Şey', season: 1, episode: 1, status: 'done', filePath: nfcFile },
+      { series: 'İçerde Şey', season: 1, episode: 2, status: 'done', filePath: nfdFile },
+    ],
+    getWatched: () => ({
+      [`file:${nfcFile.normalize('NFD')}`]: 1000,
+      [`file:${nfdFile.normalize('NFC')}`]: 2000,
+    }),
+    getCache: () => cache,
+    updateCache() {},
+    fetchImpl: async () => { throw new Error('offline') },
+    now: () => NOW,
+  })
+
+  const [show] = shows.overview()
+  assert.equal(show.watched, 2)
+  assert.equal(show.seasons.length, 1)
+  assert.equal(show.seasons[0].season, 1)
+  assert.equal(show.seasons[0].watched, 2)
+  assert.deepEqual(show.next, { season: 2, episode: 1, name: 'Gelecek Sezon', airdate: '2026-12-15' })
+})

@@ -33,6 +33,7 @@ const store = require('./store')
 const { createShowTrackerBridge, reportTitle } = require('./show-tracker')
 const { createLibrarySync, isPulledEcho } = require('./show-tracker-sync')
 const { showKey } = require('./shows')
+const { samePath, nameKey } = require('./locate')
 
 const SCHEME = 'aiomedia'
 const PAGE = path.join(__dirname, '..', 'player', 'index.html')
@@ -383,6 +384,7 @@ function languageLabel(code) {
 function sidecarTracks(filePath) {
   const dir = path.dirname(filePath)
   const stem = path.basename(filePath, path.extname(filePath))
+  const stemNfc = stem.normalize('NFC')
   let names = []
   try {
     names = fs.readdirSync(dir)
@@ -395,8 +397,8 @@ function sidecarTracks(filePath) {
     if (!SUBTITLE_EXT.has(ext)) continue
     // Anchored on the dot that follows the stem, or "Dune.mp4" would happily
     // adopt the subtitles belonging to "Dune 2".
-    if (!name.startsWith(`${stem}.`)) continue
-    if (name === path.basename(filePath)) continue
+    if (!name.normalize('NFC').startsWith(`${stemNfc}.`)) continue
+    if (name.normalize('NFC') === path.basename(filePath).normalize('NFC')) continue
     const lang = languageOfName(stem, name)
     tracks.push({
       id: `file:${name}`,
@@ -750,8 +752,17 @@ async function takeSubtitle(session, fileId) {
     embedTrack: false,
   })
 
+  const cleanupVaultSub = (subPath) => {
+    if (!vaulted || !subPath) return
+    try { fs.rmSync(subPath, { force: true }) } catch { /* best effort */ }
+    const parent = path.dirname(subPath)
+    if (path.basename(parent).startsWith('aio-sub-')) {
+      try { fs.rmSync(parent, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+
   if ((session.epoch || 0) !== epoch || session.controller?.signal.aborted) {
-    if (vaulted) try { fs.rmSync(outcome.path, { force: true }) } catch { /* best effort */ }
+    cleanupVaultSub(outcome.path)
     return { ok: false, message: 'Video değişti veya oynatıcı kapandı.' }
   }
 
@@ -760,13 +771,8 @@ async function takeSubtitle(session, fileId) {
     cues = parseCues(decodeText(fs.readFileSync(outcome.path)))
   } catch {
     cues = []
-  }
-  if (vaulted) {
-    try {
-      fs.unlinkSync(outcome.path)
-    } catch {
-      /* it was a temp file anyway */
-    }
+  } finally {
+    cleanupVaultSub(outcome.path)
   }
   if (!cues.length) return { ok: false, message: 'Altyazı indirildi ama okunamadı.' }
 
@@ -782,7 +788,7 @@ async function takeSubtitle(session, fileId) {
 
   // The library row should say so too, so the file is not searched again later.
   if (!vaulted) {
-    const download = store.getState().downloads.find((d) => d.filePath === file)
+    const download = store.getState().downloads.find((d) => samePath(d.filePath, file))
     if (download) {
       store.commit(() => {
         download.subtitlePath = outcome.path
@@ -837,19 +843,19 @@ function neighbour(session, step) {
   if (names.length < 2) return null
 
   const titleOf = (file) => {
-    const download = store.getState().downloads.find((d) => d.filePath && path.resolve(d.filePath) === path.resolve(file))
+    const download = store.getState().downloads.find((d) => samePath(d.filePath, file))
     return download && download.title ? download.title : path.basename(file, path.extname(file))
   }
 
+  const currentNfc = current.normalize('NFC')
   const here = parseName(current)
   if (here.season !== null && here.episode !== null) {
     // Episodes of the same show only — a file of another show in the same
     // folder is not "the one before", however the names happen to sort.
-    const { nameKey } = require('./locate')
     const show = nameKey(here.title)
     const episodes = names
       .map((name) => ({ name, info: parseName(name) }))
-      .filter((e) => e.name !== current && e.info.season !== null && e.info.episode !== null && nameKey(e.info.title) === show)
+      .filter((e) => e.name.normalize('NFC') !== currentNfc && e.info.season !== null && e.info.episode !== null && nameKey(e.info.title) === show)
     const order = (e) => e.info.season * 10000 + e.info.episode
     const mine = here.season * 10000 + here.episode
     const candidates = episodes
@@ -864,7 +870,7 @@ function neighbour(session, step) {
   }
 
   const sorted = names.sort((a, b) => a.localeCompare(b, 'tr', { numeric: true }))
-  const at = sorted.indexOf(current)
+  const at = sorted.findIndex((n) => n.normalize('NFC') === currentNfc)
   const other = sorted[at + step]
   if (at >= 0 && other) {
     const file = path.join(dir, other)
@@ -881,6 +887,7 @@ async function switchTo(win, session, step) {
   if (!target || !fs.existsSync(target.path)) {
     throw new Error(step > 0 ? 'Sonraki bölüm bulunamadı.' : 'Önceki bölüm bulunamadı.')
   }
+  reportToShowTracker(session, false)
   releaseSession(session)
   const token = tokenFor(target.path)
   const tool = toolUrlFor(fileSource(target.path))
@@ -1068,7 +1075,7 @@ function raiseExisting(match) {
  */
 async function open({ file, title, key }) {
   if (!fs.existsSync(file)) throw new Error('Dosya bulunamadı.')
-  if (raiseExisting((s) => !s.vault && s.file === file)) return { path: file }
+  if (raiseExisting((s) => !s.vault && samePath(s.file, file))) return { path: file }
 
   const token = tokenFor(file)
   const tool = toolUrlFor(fileSource(file))
@@ -1151,7 +1158,7 @@ const showLibrary = createLibrarySync({
 function reportToShowTracker(session, playing) {
   if (session.vault || !Number.isFinite(session.lastSeconds)) return
   const fileName = path.basename(session.file)
-  const record = store.getState().downloads.find((d) => d.filePath === session.file)
+  const record = store.getState().downloads.find((d) => samePath(d.filePath, session.file))
   showTracker.report(session, {
     title: reportTitle({ ...record, fileName }),
     seconds: session.lastSeconds,
@@ -1173,7 +1180,7 @@ async function adoptShowProgress(session) {
   session.pulledAt = null
   if (session.vault) return
   const { key, file } = session
-  const record = store.getState().downloads.find((d) => d.filePath === file)
+  const record = store.getState().downloads.find((d) => samePath(d.filePath, file))
   if (!record || !record.series || !Number.isInteger(record.season) || !Number.isInteger(record.episode)) return
   await showLibrary.pull()
   if (session.key !== key) return
@@ -1399,7 +1406,6 @@ function clockName(seconds) {
 
 /** Close any window playing `file` — it is about to be moved or rewritten. */
 function closeFile(file) {
-  const { samePath } = require('./locate')
   for (const [id, session] of sessions) {
     if (!session.file || !samePath(session.file, file)) continue
     const win = BrowserWindow.getAllWindows().find((w) => w.webContents.id === id)

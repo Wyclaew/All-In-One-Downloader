@@ -217,6 +217,14 @@ export interface Settings {
   showTrackerSync: boolean
   torPath: string
   playerSubtitleSize: 'small' | 'normal' | 'large' | 'huge'
+  playerVolume?: number
+  playerRate?: number
+  playerBoost?: number
+  playerFit?: 'contain' | 'cover' | 'fill'
+  playerAutoNext?: boolean
+  playerSubtitleStyle?: 'box' | 'outline'
+  updateTokenSealed?: string
+  settingsRev?: number
 }
 
 export interface ShowEpisode {

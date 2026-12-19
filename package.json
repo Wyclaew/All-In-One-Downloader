@@ -13,6 +13,7 @@
     "dist:mac": "npm run build && electron-builder --mac",
     "dist:win": "npm run build && electron-builder --win",
     "typecheck": "tsc --noEmit",
+    "check:electron": "node -e \"const fs=require('fs'),path=require('path'),{execFileSync}=require('child_process');const walk=(d)=>fs.readdirSync(d,{withFileTypes:true}).flatMap((e)=>{const p=path.join(d,e.name);return e.isDirectory()?walk(p):e.name.endsWith('.js')?[p]:[]});for(const f of walk('electron'))execFileSync(process.execPath,['--check',f],{stdio:'inherit'})\"",
     "test": "node --test tests/*.test.js",
     "predev": "node build/biometric-helper.js",
     "prestart": "node build/biometric-helper.js"

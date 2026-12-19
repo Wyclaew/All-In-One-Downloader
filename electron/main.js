@@ -23,6 +23,11 @@ const updater = require('./lib/updater')
 const siteAccounts = require('./lib/site-accounts')
 const cookieFiles = require('./lib/cookie-files')
 let cookieSweepTimer = null
+let recoveryNoticeTimer = null
+let tidyStartupTimer = null
+let showsStartupTimer = null
+let showsRefreshTimer = null
+let showsPullTimer = null
 const collections = require('./lib/collections').createCollectionEditor({
   getDownloads: () => store.getState().downloads,
   commit: (fn) => store.commit(fn),
@@ -325,8 +330,11 @@ function buildMenu() {
     {
       label: 'Görünüm',
       submenu: [
+        { label: 'Ana Sayfa', accelerator: 'CmdOrCtrl+Shift+H', click: () => toRenderer('view:home') },
         { label: 'Kaynaklar', accelerator: 'CmdOrCtrl+1', click: () => toRenderer('view:sources') },
         { label: 'Kitaplık', accelerator: 'CmdOrCtrl+2', click: () => toRenderer('view:library') },
+        { label: 'Diziler', accelerator: 'CmdOrCtrl+3', click: () => toRenderer('view:shows') },
+        { label: 'Kasa', accelerator: 'CmdOrCtrl+4', click: () => toRenderer('view:vault') },
         { type: 'separator' },
         { role: 'reload', label: 'Yenile' },
         { role: 'toggleDevTools', label: 'Geliştirici Araçları' },
@@ -436,7 +444,6 @@ function registerIpc() {
   handle('source:add', ({ input, useProxy = false } = {}) => {
     const urls = extractUrls(String(input || ''))
     if (!urls.length) throw new Error('Geçerli bir bağlantı bulunamadı.')
-    const settings = store.getState().settings
     const existing = store.getState().sources
     let added = 0
     for (const url of urls) {
@@ -515,14 +522,26 @@ function registerIpc() {
   handle('source:proxy', ({ id, useProxy }) => {
     const source = store.findSource(id)
     if (!source) return false
+    const nextProxy = !!useProxy
     cancelSource(id)
-    for (const download of store.getState().downloads.filter((d) => d.sourceId === id)) {
-      if (['running', 'queued'].includes(download.status)) downloader.pause(download.id)
-      download.useProxy = !!useProxy
-      if (download.resolved?.pageUrl) download.refreshPending = true
+    for (const download of store.getState().downloads) {
+      if (download.sourceId === id && ['running', 'queued'].includes(download.status)) {
+        downloader.pause(download.id)
+      }
     }
     network.releaseSource(id)
-    store.commit(() => { source.useProxy = !!useProxy; delete source.network })
+    store.commit((s) => {
+      source.useProxy = nextProxy
+      delete source.network
+      for (const download of s.downloads) {
+        if (download.sourceId !== id) continue
+        download.useProxy = nextProxy
+        if (download.resolved) {
+          download.resolved.useProxy = nextProxy
+          if (download.resolved.pageUrl) download.refreshPending = true
+        }
+      }
+    })
     queueProbe(source)
     return true
   })
@@ -698,8 +717,12 @@ function registerIpc() {
   handle('cat:rename', ({ id, name }) => {
     const clean = String(name || '').trim()
     if (!clean) throw new Error('Kategori adı boş olamaz.')
-    const cat = store.getState().categories.find((c) => c.id === id)
+    const state = store.getState()
+    const cat = state.categories.find((c) => c.id === id)
     if (!cat) return false
+    if (state.categories.some((c) => c.id !== id && c.name.toLowerCase() === clean.toLowerCase())) {
+      throw new Error('Bu kategori zaten var.')
+    }
     store.commit(() => {
       cat.name = clean
     })
@@ -774,10 +797,12 @@ function registerIpc() {
   handle('accounts:site:remove', (origin) => siteAccounts.removeSitePolicy(origin))
 
   handle('settings:reset', () => {
-    store.commit((s) => {
-      s.settings = store.defaultSettings()
-    })
-    return store.getState().settings
+    const next = store.resetSettings()
+    vault.configure({ autoLockMinutes: next.vaultAutoLockMinutes })
+    pushVault()
+    if (next.trackShows !== false) refreshShows()
+    if (next.autoStartDownloads) downloader.pumpQueue()
+    return next
   })
 
   handle('settings:pickDir', async () => {
@@ -797,8 +822,8 @@ function registerIpc() {
   handle('file:open', async (p) => {
     if (!p) throw new Error('Dosya yolu yok.')
     // The download folder is the one path that may legitimately not exist yet.
-    if (p === store.getState().settings.downloadDir) store.ensureDownloadDir()
-    const target = p === store.getState().settings.downloadDir ? p : resolveLibraryPath(p)
+    const isDownloadDir = locate.samePath(p, store.getState().settings.downloadDir)
+    const target = isDownloadDir ? store.ensureDownloadDir() : resolveLibraryPath(p)
     // Opening is for media and folders; never hand the OS something it would run.
     if (/\.(app|command|sh|bat|cmd|exe|msi|scpt|jar|pkg|dmg|ps1|vbs|js|py|lnk|url|webloc|terminal|workflow)$/i.test(target)) {
       throw new Error('Bu dosya türü buradan açılmaz.')
@@ -878,13 +903,18 @@ function registerIpc() {
       // Never rewrite a file a player is reading: its next range request would
       // land in a different file. The subtitle waits in our folder instead,
       // where that player finds it straight away.
-      embedTrack: settings.embedSubtitleFile !== false && !player.openFiles().has(videoPath),
+      embedTrack:
+        settings.embedSubtitleFile !== false &&
+        ![...player.openFiles()].some((f) => locate.samePath(f, videoPath)),
     })
 
-    store.commit(() => {
-      download.subtitlePath = outcome.path
-      download.subtitleLanguage = language || null
-    })
+    const latest = store.findDownload(downloadId)
+    if (latest) {
+      store.commit(() => {
+        latest.subtitlePath = outcome.path
+        latest.subtitleLanguage = language || null
+      })
+    }
     return outcome
   })
 
@@ -892,18 +922,21 @@ function registerIpc() {
 
   /* ---- site recipes ------------------------------------------------------ */
 
-  handle('scripts:list', () => ({
-    dir: userscripts.dir(),
-    scripts: userscripts.load().map((s) => ({
-      file: s.file,
-      name: s.name,
-      description: s.description,
-      matches: s.matches,
-      runAt: s.runAt,
-      enabled: s.enabled,
-      bytes: s.bytes,
-    })),
-  }))
+  handle('scripts:list', () => {
+    userscripts.ensureBuiltins()
+    return {
+      dir: userscripts.dir(),
+      scripts: userscripts.load().map((s) => ({
+        file: s.file,
+        name: s.name,
+        description: s.description,
+        matches: s.matches,
+        runAt: s.runAt,
+        enabled: s.enabled,
+        bytes: s.bytes,
+      })),
+    }
+  })
 
   handle('scripts:open', async () => {
     userscripts.ensureBuiltins()
@@ -932,7 +965,6 @@ function registerIpc() {
   handle('vault:create', async (passphrase) => {
     await vault.create(passphrase)
     vault.configure({ autoLockMinutes: store.getState().settings.vaultAutoLockMinutes })
-    userscripts.ensureBuiltins()
     pushVault()
     return vaultState()
   })
@@ -1062,8 +1094,9 @@ async function runTidy({ quiet = false } = {}) {
   const state = store.getState()
   const busy = player.openFiles()
   for (const d of state.downloads) {
-    if (d.filePath && (d.status === 'running' || d.status === 'queued' || d.status === 'paused')) {
-      busy.add(d.filePath)
+    if (d.status === 'running' || d.status === 'queued' || d.status === 'paused') {
+      if (d.filePath) busy.add(d.filePath)
+      if (d.ownDestPath) busy.add(d.ownDestPath)
     }
   }
   try {
@@ -1113,6 +1146,7 @@ if (!app.requestSingleInstanceLock()) {
       }
     }
     store.init()
+    userscripts.ensureBuiltins()
     cookieFiles.setReferences(store.cookieReferences())
     browsers.cleanupCookieJars()
     cookieSweepTimer = setInterval(() => {
@@ -1143,7 +1177,13 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc()
     buildMenu()
     createWindow()
-    if (store.recoveryNotice()) setTimeout(() => store.toast(store.recoveryNotice(), 'warn'), 1500)
+    if (store.recoveryNotice()) {
+      recoveryNoticeTimer = setTimeout(() => {
+        recoveryNoticeTimer = null
+        store.toast(store.recoveryNotice(), 'warn')
+      }, 1500)
+      recoveryNoticeTimer.unref?.()
+    }
     await binaries.detectTools()
     store.send('state', store.getState())
     downloader.verifyFiles()
@@ -1151,12 +1191,22 @@ if (!app.requestSingleInstanceLock()) {
     // What older versions left lying in the download folder — the player page
     // and loose subtitle files — is cleared up once per launch, after the window
     // is up so it never delays it.
-    setTimeout(() => runTidy({ quiet: true }), 8000)
+    tidyStartupTimer = setTimeout(() => {
+      tidyStartupTimer = null
+      runTidy({ quiet: true })
+    }, 8000)
+    tidyStartupTimer.unref?.()
     updater.schedule()
-    setTimeout(refreshShows, 30000)
-    setInterval(refreshShows, CHECK_INTERVAL_MS).unref()
+    showsStartupTimer = setTimeout(() => {
+      showsStartupTimer = null
+      refreshShows()
+    }, 30000)
+    showsStartupTimer.unref?.()
+    showsRefreshTimer = setInterval(refreshShows, CHECK_INTERVAL_MS)
+    showsRefreshTimer.unref?.()
     player.showLibrary.pull()
-    setInterval(() => player.showLibrary.pull(), LIBRARY_PULL_MS).unref()
+    showsPullTimer = setInterval(() => player.showLibrary.pull(), LIBRARY_PULL_MS)
+    showsPullTimer.unref?.()
     // Tor was left running last time: bring it back up so the proxy address in
     // settings keeps meaning something across a restart.
     tor.restoreIfWanted()
@@ -1172,6 +1222,18 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     clearInterval(cookieSweepTimer)
+    clearTimeout(recoveryNoticeTimer)
+    clearTimeout(tidyStartupTimer)
+    clearTimeout(showsStartupTimer)
+    clearInterval(showsRefreshTimer)
+    clearInterval(showsPullTimer)
+    cookieSweepTimer = null
+    recoveryNoticeTimer = null
+    tidyStartupTimer = null
+    showsStartupTimer = null
+    showsRefreshTimer = null
+    showsPullTimer = null
+    updater.stop()
     mediaInspection.shutdown()
     downloader.killAll()
     probe.killAll()

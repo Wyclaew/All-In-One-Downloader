@@ -66,6 +66,43 @@ test('HLS parser preserves byte ranges, sequence IV and rejects live/DRM', () =>
   assert.equal(p.segments[1].key.iv, '00000000000000000000000000000008')
   assert.throws(() => hls.parseMediaPlaylist('#EXTM3U\n#EXTINF:1,\na.ts', 'https://example.test/'), { code: 'HLS_UNSUPPORTED' })
   assert.throws(() => hls.parseMediaPlaylist('#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="key"\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST', 'https://example.test/'), /DRM/)
+  for (const badSeq of ['abc', '-1', '1.5', '']) {
+    assert.throws(
+      () => hls.parseMediaPlaylist(`#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:${badSeq}\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST`, 'https://example.test/'),
+      { code: 'HLS_UNSUPPORTED' }
+    )
+  }
+})
+
+test('AES-128 encrypted stream returning HTML or JSON error page classifies as 403 expired before decryption', async (t) => {
+  let payload = '<!doctype html><html><body>Expired</body></html>'
+  let keyRequests = 0
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/key') { keyRequests += 1; res.end(key); return }
+    if (req.url === '/master.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' })
+      res.end('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-KEY:METHOD=AES-128,URI="/key"\n#EXTINF:1,\n/seg.ts\n#EXT-X-ENDLIST\n')
+      return
+    }
+    if (req.url === '/seg.ts') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(payload); return }
+    res.writeHead(404); res.end()
+  })
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  t.after(async () => { srv.closeAllConnections(); await new Promise((r) => srv.close(r)) })
+  const srvBase = `http://127.0.0.1:${srv.address().port}`
+  for (const [name, body] of [
+    ['aes-html-expired', '<!doctype html><html><body>Expired</body></html>'],
+    ['aes-json-expired', '{"error":"expired"             }'],
+  ]) {
+    payload = body
+    const destPath = path.join(root, `${name}.mp4`)
+    await assert.rejects(
+      hls.transferHls({ url: `${srvBase}/master.m3u8`, destPath, download: { audioOnly: false }, settings: { connections: 1 }, onHandle() {}, onNote() {}, onProgress() {} }),
+      (err) => err.status === 403
+    )
+    assert.equal(fs.existsSync(destPath), false)
+  }
+  assert.equal(keyRequests, 0)
 })
 test('own HLS engine transfers plain, AES-128, byte-range and prefixed fragments to playable files', { skip }, async () => {
   // packed.ts is a generated concatenation, supplied below via server's lookup.

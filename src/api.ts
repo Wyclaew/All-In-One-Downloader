@@ -5,6 +5,7 @@ import type {
   Category,
   DownloadRequest,
   Outlook,
+  ProgressEvent,
   Settings,
   SubtitleOutcome,
   SubtitleSearch,
@@ -123,7 +124,7 @@ interface Bridge {
   writeClipboard(text: string): Promise<Result<boolean>>
   onState(handler: (state: AppState) => void): () => void
   onVault(handler: (state: VaultState) => void): () => void
-  onProgress(handler: (p: unknown) => void): () => void
+  onProgress(handler: (p: ProgressEvent) => void): () => void
   onOutlook(handler: (p: Outlook) => void): () => void
   onTor(handler: (p: TorStatus) => void): () => void
   onUpdate(handler: (p: UpdateState) => void): () => void

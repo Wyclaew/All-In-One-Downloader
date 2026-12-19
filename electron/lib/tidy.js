@@ -20,7 +20,7 @@
 const fs = require('fs')
 const path = require('path')
 const subtitles = require('./subtitles')
-const { isMedia } = require('./locate')
+const { isMedia, samePath } = require('./locate')
 
 const SUB_EXT = new Set(['.vtt', '.srt', '.ass', '.ssa'])
 
@@ -38,7 +38,7 @@ function isOurPlayerPage(file) {
 /** `Film.tr.vtt` → { video: 'Film.mp4', lang: 'tr' } when Film.<media> exists. */
 function ownerOf(name, mediaByStem) {
   const ext = path.extname(name)
-  const rest = name.slice(0, -ext.length)
+  const rest = name.slice(0, -ext.length).normalize('NFC')
   // "Film.srt" with no language tag — and a title that has dots of its own
   // ("Mr. Robot.srt") must not be split at them.
   const whole = mediaByStem.get(rest)
@@ -77,7 +77,7 @@ async function tidyFolder(dir, { busy = new Set() } = {}) {
 
   const mediaByStem = new Map()
   for (const name of names) {
-    if (isMedia(name)) mediaByStem.set(path.basename(name, path.extname(name)), name)
+    if (isMedia(name)) mediaByStem.set(path.basename(name, path.extname(name)).normalize('NFC'), name)
   }
 
   // Group the loose subtitles by the video they belong to, so each video is
@@ -93,7 +93,7 @@ async function tidyFolder(dir, { busy = new Set() } = {}) {
   }
 
   for (const [video, subs] of byVideo) {
-    if (busy.has(video)) continue
+    if ([...busy].some((b) => samePath(b, video))) continue
     const ext = path.extname(video).toLowerCase()
     const audioOnly = ['.mp3', '.m4a', '.opus', '.ogg', '.oga', '.wav', '.flac', '.aac'].includes(ext)
     // ffmpeg will not read a code-page SRT; give it UTF-8 copies to work from.

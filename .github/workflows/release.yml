@@ -35,6 +35,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Build macOS biometric helper
+        if: runner.os == 'macOS'
+        run: node build/biometric-helper.js
+
       - name: Verify tag matches package version
         run: node -e "if(process.env.GITHUB_REF_TYPE==='tag' && process.env.GITHUB_REF_NAME!=='v'+require('./package.json').version) process.exit(1)"
 

@@ -103,3 +103,57 @@ test('valid extensionless WebVTT survives a CDN generic binary MIME label', asyn
     assert.ok(fs.readFileSync(out, 'utf8').startsWith('WEBVTT'))
   } finally { await cleanupSubtitle(out) }
 })
+
+test('subtitles.embedMany respects AbortSignal and removes temp output without overwriting videoPath', async () => {
+  const { EventEmitter } = require('events')
+  const videoPath = path.join(root, 'embed-target.mp4')
+  const srtPath = path.join(root, 'embed-target.tr.srt')
+  const tempPath = `${videoPath}.aio-subs.mp4`
+  fs.writeFileSync(videoPath, 'original-video-bytes')
+  fs.writeFileSync(srtPath, '1\n00:00:00,000 --> 00:00:01,000\nMerhaba\n')
+
+  const signals = []
+  let spawnedChild = null
+  let seenHandle = null
+  delete require.cache[require.resolve('../electron/lib/subtitles.js')]
+  const subtitles = load('electron/lib/subtitles.js', {
+    './binaries': { ffmpegPath: () => 'fake-ffmpeg', ffprobePath: () => 'fake-ffprobe', toolEnv: () => ({}) },
+    child_process: {
+      execFile: (_bin, _args, _opts, cb) => cb(null, JSON.stringify({ streams: [] }), ''),
+      spawn: (_bin, args) => {
+        const out = args.at(-1)
+        fs.writeFileSync(out, 'partial-temp-muxed')
+        spawnedChild = new EventEmitter()
+        spawnedChild.kill = (sig) => { signals.push(sig) }
+        return spawnedChild
+      },
+    },
+  })
+
+  // Pre-aborted signal returns immediately without touching videoPath
+  const preAborted = new AbortController()
+  preAborted.abort()
+  assert.deepEqual(
+    await subtitles.embedMany(videoPath, [{ path: srtPath, lang: 'tr' }], { signal: preAborted.signal }),
+    { ok: false, reason: 'aborted', embedded: [] }
+  )
+
+  // Mid-mux abort kills child, deletes temp output, and leaves videoPath intact
+  const controller = new AbortController()
+  const pending = subtitles.embedMany(videoPath, [{ path: srtPath, lang: 'tr' }], {
+    signal: controller.signal,
+    onHandle: (c) => { seenHandle = c },
+  })
+  for (let i = 0; i < 10 && !spawnedChild; i++) await new Promise((r) => setTimeout(r, 5))
+  assert.equal(seenHandle, spawnedChild)
+  assert.equal(fs.existsSync(tempPath), true)
+
+  controller.abort()
+  assert.deepEqual(signals, [process.platform === 'win32' ? undefined : 'SIGTERM'])
+  spawnedChild.emit('close', 0)
+
+  const result = await pending
+  assert.deepEqual(result, { ok: false, reason: 'aborted', embedded: [] })
+  assert.equal(fs.existsSync(tempPath), false)
+  assert.equal(fs.readFileSync(videoPath, 'utf8'), 'original-video-bytes')
+})

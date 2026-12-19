@@ -47,7 +47,7 @@ async function fetchSubtitle(url, outTemp, { resolved = {}, proxy = resolved.pro
       response = await fetchVia(parsed.href, {
         headers,
         headersFor: (next) => { const cookie = cookieHeaderFor(scope.cookieFile, next); return cookie ? { Cookie: cookie } : {} },
-        proxy, signal: combined, allowBinaryText: true, timeoutMs: 8000, maxBytes: limit, retries: 0, allowBinaryText: true,
+        proxy, signal: combined, allowBinaryText: true, timeoutMs: 8000, maxBytes: limit, retries: 0,
       })
     } finally { reserved -= limit }
     if (response.status < 200 || response.status >= 300) throw new Error(`Altyazı kaynağı HTTP ${response.status || '?'} döndürdü.`)

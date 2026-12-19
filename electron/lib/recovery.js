@@ -4,6 +4,7 @@
 function failureKind(error) {
   const text = [error?.code, error?.message, error?.raw, error].join(' ')
   if (error?.code === 'ABORTED' || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return 'aborted'
+  if (error?.code === 'AUDIO_LANGUAGE_UNAVAILABLE') return 'permanent'
   if (/ENOSPC|EACCES|EROFS|disk full|no space left|permission denied/i.test(text)) return 'disk'
   if (/DRM|Widevine|FairPlay|PlayReady/i.test(text)) return 'protected'
   if (/members.only|private video|login required|sign in|log in|authentication required|captcha/i.test(text)) return 'auth'

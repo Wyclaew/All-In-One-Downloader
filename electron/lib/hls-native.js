@@ -50,7 +50,11 @@ function parseMediaPlaylist(text, baseUrl) {
   }
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim()
-    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) sequence = BigInt(line.split(':')[1].trim())
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      const seq = line.slice('#EXT-X-MEDIA-SEQUENCE:'.length).trim()
+      if (!/^\d+$/.test(seq)) throw unsupported('HLS parça sıra numarası okunamadı.')
+      sequence = BigInt(seq)
+    }
     else if (line.startsWith('#EXT-X-KEY:')) {
       const a = attrs(line)
       if (a.METHOD === 'NONE') key = null
@@ -258,8 +262,11 @@ async function transferHls({ url, audioUrl = null, audioLanguage = null, audioNa
             let received = 0
             const bytes = await requestBytes(task.url, resolved, { proxy, signal: controller.signal, range: task.range, limit, maximum: hostConnections,
               onBytes: (done, size) => { wireBytes += done - received; received = done; active.set(task.index, { done, size: size || done }); report() } })
+            const isErrorPayload = (buf) => /^\s*(?:<!doctype|<html|\{\s*"(?:error|message)")/i.test(buf.subarray(0, 200).toString('utf8'))
+            if (isErrorPayload(bytes)) throw Object.assign(new Error('Akış adresi geçmiş; HLS sunucusu video yerine hata sayfası döndürdü.'), { status: 403 })
+            if (task.key && (!bytes.length || bytes.length % 16 !== 0)) throw unsupported('Şifreli HLS parçası geçersiz boyutta.')
             let data = decryptSegment(bytes, task.key ? { ...task.key, bytes: await loadKey(task.key) } : null)
-            if (/^\s*(?:<!doctype|<html|\{\s*"(?:error|message)")/i.test(data.subarray(0, 200).toString('utf8'))) throw Object.assign(new Error('Akış adresi geçmiş; HLS sunucusu video yerine hata sayfası döndürdü.'), { status: 403 })
+            if (isErrorPayload(data)) throw Object.assign(new Error('Akış adresi geçmiş; HLS sunucusu video yerine hata sayfası döndürdü.'), { status: 403 })
             data = mediaBytes(data)
             const file = path.join(dir, `${task.index}.bin`)
             await fsp.writeFile(file + '.tmp', data)

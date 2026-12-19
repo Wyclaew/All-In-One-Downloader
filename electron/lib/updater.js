@@ -192,7 +192,7 @@ async function performCheck() {
     if (!parseVersion(latest) || release.draft || release.prerelease) throw new Error('GitHub geçerli bir kararlı sürüm döndürmedi.')
     if (compareVersions(latest, current) <= 0) {
       pending = null
-      return publish({ phase: 'current', latest, automatic: false, notes: '', message: manualCheck ? 'Uygulama güncel.' : '' })
+      return publish({ phase: 'current', latest, automatic: false, notes: '', private: false, message: manualCheck ? 'Uygulama güncel.' : '' })
     }
     const name = manifestName()
     const assetOf = (n) => (release.assets || []).find((a) => a.name === n)
@@ -226,10 +226,12 @@ async function performCheck() {
       notes,
       url: release.html_url || RELEASES_PAGE,
       automatic: !!(target && app.isPackaged),
+      private: false,
       message: '',
     })
   } catch (err) {
     if (pending && previous.phase === 'available') return publish({ ...previous, message: manualCheck ? err.message : previous.message })
+    pending = null
     return publish({ phase: manualCheck ? 'error' : 'idle', automatic: false, message: manualCheck ? err.message : '', private: err.code === 'PRIVATE' })
   }
 }
@@ -368,10 +370,20 @@ function runWindowsInstaller(exe) {
   return launchDetached(exe, ['/S', '--updated', '--force-run'])
 }
 
+function stop() {
+  if (startupTimer) {
+    clearTimeout(startupTimer)
+    startupTimer = null
+  }
+  if (timer) {
+    clearInterval(timer)
+    timer = null
+  }
+}
+
 /** Check shortly after start, then every six hours, if the user allows it. */
 function schedule() {
-  if (timer) clearInterval(timer)
-  clearTimeout(startupTimer)
+  stop()
   const run = () => {
     if (store.getState().settings.autoCheckUpdates === false) return
     check().catch(() => {})
@@ -379,9 +391,9 @@ function schedule() {
   startupTimer = setTimeout(run, 15000)
   startupTimer.unref?.()
   timer = setInterval(run, 6 * 3600 * 1000)
-  if (timer.unref) timer.unref()
+  timer.unref?.()
 }
 
 const getStatus = () => ({ ...state, current: app.getVersion(), hasToken: !!store.getState().settings.updateTokenSealed })
 
-module.exports = { check, install, schedule, getStatus, setToken, compareVersions, parseManifest, validTarget, _swapMac: swapMac }
+module.exports = { check, install, schedule, stop, getStatus, setToken, compareVersions, parseManifest, validTarget, _swapMac: swapMac }

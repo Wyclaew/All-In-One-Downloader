@@ -43,3 +43,62 @@ test('retry can change the failed language on the same record without reprocessi
   assert.equal(chosen.length, priorCalls + 1)
   assert.equal(failed.refreshPending, false)
 })
+
+test('retry changing quality or audioOnly clears stale file metadata and ownDestPath partials while preserving rejectedAudioFilePath', async () => {
+  const targets = require('../electron/lib/download-targets')
+  const state = store.getState()
+  const wrongAudioPath = path.join(root, 'wrong-audio.mp4')
+  fs.writeFileSync(wrongAudioPath, 'keep-rejected-audio')
+
+  // Pause pumpQueue during retry setup by disabling autoStartDownloads or checking immediately after retry
+  const d = downloader.enqueue({ url: 'https://example.test/format-change', title: 'Format Change', quality: 1080, audioOnly: false })
+  const ownDestPath = targets.reserve({ dir: root, base: 'Format Change', ext: 'mp4', id: d.id })
+  const segDir = `${ownDestPath}.segments`
+  fs.mkdirSync(segDir, { recursive: true })
+  fs.writeFileSync(path.join(segDir, 'plan.json'), JSON.stringify({ magic: 'AIO_HLS1', completed: {} }))
+  fs.writeFileSync(`${ownDestPath}.part`, 'partial-bytes')
+  fs.writeFileSync(`${ownDestPath}.part.parts`, 'journal')
+
+  d.status = 'paused'
+  d.ownDestPath = ownDestPath
+  d.filePath = path.join(root, 'stale-completed.mp4')
+  d.fileSize = 9999
+  d.pendingFilePath = wrongAudioPath
+
+  const prevConcurrency = state.settings.concurrency
+  const busySlot = { id: 'busy-slot', status: 'running' }
+  state.settings.concurrency = 1
+  state.downloads.push(busySlot)
+  try {
+    downloader.retry(d.id, { quality: 720 })
+    assert.equal(d.ownDestPath, null)
+    assert.equal(d.filePath, null)
+    assert.equal(d.fileSize, null)
+    assert.equal(d.rejectedAudioFilePath, wrongAudioPath)
+    assert.equal(fs.existsSync(wrongAudioPath), true)
+    assert.equal(fs.readFileSync(wrongAudioPath, 'utf8'), 'keep-rejected-audio')
+    assert.equal(fs.existsSync(`${ownDestPath}.part`), false)
+    assert.equal(fs.existsSync(`${ownDestPath}.part.parts`), false)
+    assert.equal(fs.existsSync(segDir), false)
+    assert.equal(fs.existsSync(`${ownDestPath}.aio-owner`), false)
+
+    // Also verify audioOnly toggle clears stale fields & partials
+    const ownDest2 = targets.reserve({ dir: root, base: 'Format Change 2', ext: 'mp4', id: d.id })
+    fs.writeFileSync(`${ownDest2}.part`, 'partial-2')
+    d.status = 'error'
+    d.ownDestPath = ownDest2
+    d.filePath = path.join(root, 'stale-2.mp4')
+    d.fileSize = 1234
+    downloader.retry(d.id, { audioOnly: true })
+    assert.equal(d.audioOnly, true)
+    assert.equal(d.ownDestPath, null)
+    assert.equal(d.filePath, null)
+    assert.equal(d.fileSize, null)
+    assert.equal(fs.existsSync(`${ownDest2}.part`), false)
+    assert.equal(fs.existsSync(wrongAudioPath), true)
+  } finally {
+    state.downloads = state.downloads.filter((item) => item.id !== 'busy-slot')
+    state.settings.concurrency = prevConcurrency
+    downloader.remove(d.id)
+  }
+})

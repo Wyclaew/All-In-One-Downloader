@@ -24,4 +24,42 @@ test('restart clears dead network and metadata activity and preserves explicit p
   assert.equal(state.settings.isolateTorSources, true)
   store.flush()
 })
+
+test('resetSettings preserves updateTokenSealed and keeps settingsRev at 3', () => {
+  const state = store.getState()
+  state.settings.updateTokenSealed = 'sealed-token-abc'
+  state.settings.concurrency = 5
+  state.settings.theme = 'dark'
+
+  const reset = store.resetSettings()
+  assert.equal(reset.updateTokenSealed, 'sealed-token-abc')
+  assert.equal(reset.settingsRev, 3)
+  assert.equal(reset.concurrency, store.defaultSettings().concurrency)
+  assert.equal(reset.theme, store.defaultSettings().theme)
+  store.flush()
+})
+
+test('moveFileKey migrates positions, watched, and delays across NFD and NFC paths', () => {
+  const state = store.getState()
+  const oldNfc = path.join(root, 'Dizi Şey S01E01.mp4').normalize('NFC')
+  const oldNfd = oldNfc.normalize('NFD')
+  const movedNfc = path.join(root, 'Taşınan Şey S01E01.mp4').normalize('NFC')
+  assert.notEqual(oldNfc, oldNfd)
+
+  state.positions[`file:${oldNfd}`] = { at: 42, duration: 200, seen: 1000 }
+  state.watched[`file:${oldNfd}`] = 1500
+  state.delays[`file:${oldNfd}`] = 1.5
+
+  // Call moveFileKey with NFC `from` while maps hold NFD `from`
+  store.moveFileKey(oldNfc, movedNfc)
+
+  assert.equal(state.positions[`file:${oldNfd}`], undefined)
+  assert.equal(state.watched[`file:${oldNfd}`], undefined)
+  assert.equal(state.delays[`file:${oldNfd}`], undefined)
+  assert.deepEqual(state.positions[`file:${movedNfc}`], { at: 42, duration: 200, seen: 1000 })
+  assert.equal(state.watched[`file:${movedNfc}`], 1500)
+  assert.equal(state.delays[`file:${movedNfc}`], 1.5)
+  store.flush()
+})
+
 test.after(() => { store.flush(); fs.rmSync(root, { recursive: true, force: true }) })

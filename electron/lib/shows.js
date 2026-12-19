@@ -51,7 +51,10 @@ function createShows({ getDownloads, getCache, updateCache, fetchImpl, now = Dat
   /** Series in the library, by key, with the episodes actually on disk. */
   function librarySeries() {
     const series = new Map()
-    const watched = getWatched()
+    const watched = new Map()
+    for (const [k, v] of Object.entries(getWatched() || {})) {
+      if (v) watched.set(k.normalize('NFC'), v)
+    }
     for (const d of getDownloads()) {
       const name = validName(d.series)
       if (!name || d.status !== 'done' || d.missing) continue
@@ -60,7 +63,7 @@ function createShows({ getDownloads, getCache, updateCache, fetchImpl, now = Dat
       const entry = series.get(key)
       if (Number.isInteger(d.season) && Number.isInteger(d.episode)) {
         entry.owned.add(episodeKey(d.season, d.episode))
-        if (watched[`file:${d.filePath}`]) entry.finished.add(episodeKey(d.season, d.episode))
+        if (d.filePath && watched.has(`file:${String(d.filePath).normalize('NFC')}`)) entry.finished.add(episodeKey(d.season, d.episode))
       } else entry.unnumbered += 1
     }
     return series
@@ -82,14 +85,15 @@ function createShows({ getDownloads, getCache, updateCache, fetchImpl, now = Dat
     for (const e of cached.show.episodes) {
       const have = owned.has(episodeKey(e.season, e.episode))
       const aired = !!e.airdate && e.airdate <= today
+      if (!aired && e.airdate && (!next || e.airdate < next.airdate)) next = e
+      if (!aired && !have) continue
       const seen = watched.has(episodeKey(e.season, e.episode))
       if (!seasons.has(e.season)) seasons.set(e.season, { season: e.season, total: 0, have: 0, watched: 0, missing: [] })
       const season = seasons.get(e.season)
-      if (aired || have) season.total += 1
-      if ((aired || have) && seen) season.watched += 1
+      season.total += 1
+      if (seen) season.watched += 1
       if (have) season.have += 1
       else if (aired) season.missing.push({ episode: e.episode, name: e.name, airdate: e.airdate, watched: seen })
-      if (!aired && e.airdate && (!next || e.airdate < next.airdate)) next = e
     }
     const list = [...seasons.values()].sort((a, b) => a.season - b.season)
     return {

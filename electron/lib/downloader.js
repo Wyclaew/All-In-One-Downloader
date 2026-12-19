@@ -505,6 +505,43 @@ function deletePartials(job, settings) {
   }
 }
 
+/**
+ * Clean partial/cache artifacts and release ownership for an abandoned
+ * `ownDestPath` without ever deleting a completed `filePath` or
+ * `rejectedAudioFilePath`.
+ */
+function cleanPartialArtifacts(destPath, downloadId) {
+  if (!destPath) return
+  const abs = path.resolve(destPath)
+  if (fs.existsSync(`${abs}.aio-owner`) && !targets.owned(abs, downloadId)) return
+  require('./hls-native').cleanCache(abs)
+  require('./dash-native').cleanCache(abs)
+  for (const p of [`${abs}.part`, `${abs}.ytdl`, `${abs}.part.parts`, `${abs}.part.single`]) {
+    try {
+      fs.unlinkSync(p)
+    } catch {
+      /* nothing to remove */
+    }
+  }
+
+  const dir = path.dirname(abs)
+  const base = path.basename(abs)
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(`${base}.`)) continue
+      if (!/\.(part(-Frag\d+)?|ytdl|parts|single)$/i.test(name)) continue
+      try {
+        fs.unlinkSync(path.join(dir, name))
+      } catch {
+        /* already gone */
+      }
+    }
+  } catch {
+    /* directory gone */
+  }
+  targets.release(abs, downloadId)
+}
+
 /** Everything both engines need in place before the first byte moves. */
 function beginJob(download) {
   const job = {
@@ -523,6 +560,7 @@ function beginJob(download) {
     alreadyPath: null,
     stderrTail: '',
     abort: new AbortController(),
+    killTimer: null,
     lastActivity: Date.now(),
     cookieLeases: new Map(),
   }
@@ -570,6 +608,8 @@ function settle(job, download, settings, outcome) {
   job.settled = true
   clearInterval(job.diskWatch)
   clearInterval(job.watchdog)
+  clearTimeout(job.killTimer)
+  job.killTimer = null
   jobs.delete(download.id)
 
   if (outcome.canceled) {
@@ -699,7 +739,9 @@ async function completeJob(job, download, settings, filePath) {
           store.toast(`${download.title}: ${found ? 'istenen dilde altyazı yok' : 'akışta altyazı bulunamadı'}.`, 'info')
         }
       }
-      if (!job.paused && !job.canceled && settings.autoFetchSubtitles) await autoSubtitles(download, filePath, settings).catch((err) => store.toast(`Altyazı eklenemedi: ${err.message}`, 'warn'))
+      if (!job.paused && !job.canceled && settings.autoFetchSubtitles) await autoSubtitles(download, filePath, settings, job).catch((err) => {
+        if (!job.paused && !job.canceled) store.toast(`Altyazı eklenemedi: ${err.message}`, 'warn')
+      })
     }
     return settle(job, download, settings, { paused: job.paused, canceled: job.canceled, ok: true, filePath })
   } catch (err) {
@@ -925,7 +967,7 @@ async function startYtdlp(download, settings) {
     if (Date.now() - job.lastActivity < 90000) return
     job.stderrTail += '\nERROR: network transfer timed out'
     child.kill('SIGTERM')
-    const insist = setTimeout(() => { if (jobs.get(download.id) === job) child.kill('SIGKILL') }, 1500)
+    const insist = setTimeout(() => { if (jobs.get(download.id) === job && !job.settled) try { child.kill('SIGKILL') } catch {} }, 1500)
     insist.unref?.()
   }, 10000)
   job.watchdog.unref?.()
@@ -972,6 +1014,8 @@ async function startYtdlp(download, settings) {
         job.settled = true
         clearInterval(job.diskWatch)
         clearInterval(job.watchdog)
+        clearTimeout(job.killTimer)
+        job.killTimer = null
         jobs.delete(download.id)
         cleanupTemp(job)
         store.commit(() => {
@@ -1091,11 +1135,14 @@ async function fetchStreamSubtitles(download, filePath, settings, job = null) {
 
   let embedded = false
   if (saved.length && !job?.paused && !job?.canceled) {
-    const result = await subtitles.embedMany(filePath, saved)
+    const result = await subtitles.embedMany(filePath, saved, {
+      signal: job?.abort.signal,
+      onHandle: (child) => { if (job) job.child = child },
+    })
     embedded = result.ok
     // Inside the video now; the loose copies would only show up twice in our
     // player. If the mux failed they stay in our folder, where the player finds them.
-    if (result.ok) for (const sub of saved) fs.rmSync(sub.path, { force: true })
+    if (result.ok && !job?.paused && !job?.canceled) for (const sub of saved) fs.rmSync(sub.path, { force: true })
   }
   return { found: tracks.length, saved, embedded }
 }
@@ -1105,7 +1152,8 @@ async function fetchStreamSubtitles(download, filePath, settings, job = null) {
  * were timed against this exact file, so they need no alignment and can't be
  * the wrong release. Anything less certain is left for the user to choose.
  */
-async function autoSubtitles(download, filePath, settings) {
+async function autoSubtitles(download, filePath, settings, job = null) {
+  if (job?.paused || job?.canceled || job?.abort.signal.aborted) return
   const subtitles = require('./subtitles')
   const { audioLanguages, normaliseLanguage } = require('./mediainfo')
 
@@ -1173,7 +1221,7 @@ async function autoSubtitles(download, filePath, settings) {
       }
     }
   }
-  if (!pick) return
+  if (!pick || job?.paused || job?.canceled || job?.abort.signal.aborted) return
 
   try {
     const outcome = await subtitles.apply({
@@ -1184,7 +1232,10 @@ async function autoSubtitles(download, filePath, settings) {
       apiKey: settings.subtitleApiKey,
       sync: guessed && settings.syncSubtitles,
       embedTrack: settings.embedSubtitleFile !== false,
+      signal: job?.abort.signal,
+      onHandle: (child) => { if (job) job.child = child },
     })
+    if (job?.paused || job?.canceled || job?.abort.signal.aborted) return
     store.commit(() => {
       download.subtitlePath = outcome.path
       download.subtitleLanguage = pick.language
@@ -1196,7 +1247,7 @@ async function autoSubtitles(download, filePath, settings) {
       'ok'
     )
   } catch (err) {
-    store.toast(`Altyazı eklenemedi: ${err.message}`, 'warn')
+    if (!job?.paused && !job?.canceled && err?.code !== 'ABORTED') store.toast(`Altyazı eklenemedi: ${err.message}`, 'warn')
   }
 }
 
@@ -1337,11 +1388,19 @@ function pause(id) {
   }
   job.paused = true
   job.abort.abort()
-  try {
-    job.child.kill(process.platform === 'win32' ? undefined : 'SIGTERM')
-  } catch {
-    /* already exited */
+  const stop = (signal) => {
+    try {
+      job.child?.kill(process.platform === 'win32' ? undefined : signal)
+    } catch {
+      /* already exited */
+    }
   }
+  stop('SIGTERM')
+  clearTimeout(job.killTimer)
+  job.killTimer = setTimeout(() => {
+    if (jobs.get(id) === job && !job.settled) stop('SIGKILL')
+  }, 1500)
+  job.killTimer.unref?.()
 }
 
 function resume(id) {
@@ -1394,17 +1453,18 @@ function cancel(id) {
 
   const stop = (signal) => {
     try {
-      if (job.child) job.child.kill(process.platform === 'win32' ? undefined : signal)
+      job.child?.kill(process.platform === 'win32' ? undefined : signal)
     } catch {
       /* already gone */
     }
   }
   stop('SIGTERM')
+  clearTimeout(job.killTimer)
   // Still there a moment later? It is not going to leave on its own.
-  const insist = setTimeout(() => {
-    if (jobs.get(id) === job) stop('SIGKILL')
+  job.killTimer = setTimeout(() => {
+    if (jobs.get(id) === job && !job.settled) stop('SIGKILL')
   }, 1500)
-  if (insist.unref) insist.unref()
+  job.killTimer.unref?.()
 }
 
 /**
@@ -1421,6 +1481,9 @@ function settleRemoved(download) {
   if (job) {
     job.settled = true
     clearInterval(job.diskWatch)
+    clearInterval(job.watchdog)
+    clearTimeout(job.killTimer)
+    job.killTimer = null
     jobs.delete(download.id)
     deletePartials(job, settings)
     cleanupTemp(job)
@@ -1441,13 +1504,19 @@ function retry(id, options = {}) {
   const audioFailure = download.errorCode === 'AUDIO_LANGUAGE_UNAVAILABLE' || /İstenen .* ses/.test(download.error || '')
   const previousFailure = failureKind({ code: download.errorCode, message: download.error || '' })
   const changedAudio = options.preferredAudioLanguage !== undefined && options.preferredAudioLanguage !== download.preferredAudioLanguage
-  const changedFormat = options.quality !== undefined && Number(options.quality) !== download.quality || options.audioOnly !== undefined && !!options.audioOnly !== !!download.audioOnly
+  const changedFormat = (options.quality !== undefined && Number(options.quality) !== download.quality) ||
+    (options.audioOnly !== undefined && !!options.audioOnly !== !!download.audioOnly)
+  const abandonedOwnDest = changedFormat ? download.ownDestPath : null
   store.commit(() => {
     if (options.preferredAudioLanguage !== undefined) { download.preferredAudioLanguage = options.preferredAudioLanguage; download.audioSelectionExplicit = options.preferredAudioLanguage !== 'auto' }
     if (options.quality !== undefined) download.quality = Math.max(0, Number(options.quality) || 0)
     if (options.audioOnly !== undefined) download.audioOnly = !!options.audioOnly
     if ((audioFailure || changedAudio || changedFormat) && download.pendingFilePath) { download.rejectedAudioFilePath = download.pendingFilePath; download.pendingFilePath = null }
-    if (changedFormat) download.ownDestPath = null
+    if (changedFormat) {
+      download.ownDestPath = null
+      download.filePath = null
+      download.fileSize = null
+    }
     if (audioFailure || changedAudio) download.verifiedAudioChoice = null
     download.errorCode = null
     download.audioWarning = null
@@ -1460,6 +1529,7 @@ function retry(id, options = {}) {
     download.recoveryCount = 0
     download.refreshPending = !audioFailure && !changedAudio && !changedFormat && previousFailure !== 'network' && !!download.resolved?.pageUrl
   })
+  if (abandonedOwnDest) cleanPartialArtifacts(abandonedOwnDest, download.id)
   pump_queue()
 }
 
@@ -1471,11 +1541,21 @@ function remove(id, { deleteFile = false } = {}) {
   if (job) {
     job.canceled = true
     job.abort.abort()
-    try {
-      job.child.kill(process.platform === 'win32' ? undefined : 'SIGTERM')
-    } catch {
-      /* already exited */
+    const stop = (signal) => {
+      try {
+        job.child?.kill(process.platform === 'win32' ? undefined : signal)
+      } catch {
+        /* already exited */
+      }
     }
+    stop('SIGTERM')
+    clearTimeout(job.killTimer)
+    job.killTimer = setTimeout(() => {
+      if (jobs.get(id) === job && !job.settled) stop('SIGKILL')
+    }, 1500)
+    job.killTimer.unref?.()
+  } else if (download.ownDestPath) {
+    cleanPartialArtifacts(download.ownDestPath, download.id)
   }
   if (deleteFile && download.filePath) {
     try {
@@ -1584,11 +1664,14 @@ function killAll() {
   for (const id of retryTimers.keys()) clearRecovery(id)
   for (const [, job] of jobs) {
     job.paused = true
+    job.settled = true
     job.abort.abort()
     clearInterval(job.watchdog)
     clearInterval(job.diskWatch)
+    clearTimeout(job.killTimer)
+    job.killTimer = null
     try {
-      job.child.kill()
+      job.child?.kill()
     } catch {
       /* already exited */
     }

@@ -96,13 +96,21 @@ export default function App() {
 
   /* ---- native menu actions ---------------------------------------------- */
 
+  const settingsRef = useRef(state?.settings)
+  settingsRef.current = state?.settings
+  const submitRef = useRef(submit)
+  submitRef.current = submit
+
   useEffect(() => {
     if (!menuAction) return
     const { action } = menuAction
+    const settings = settingsRef.current
     if (action === 'settings') setView('settings')
     if (action === 'view:home') setView('home')
     if (action === 'view:sources') setView('sources')
     if (action === 'view:library') setView('library')
+    if (action === 'view:shows' && settings?.trackShows !== false) setView('shows')
+    if (action === 'view:vault' && settings?.vaultEnabled !== false) setView('vault')
     if (action === 'focus-url') {
       urlRef.current?.focus()
       urlRef.current?.select()
@@ -114,11 +122,20 @@ export default function App() {
     if (action === 'paste-add') {
       api.readClipboard().then((text) => {
         const value = (text || '').trim()
-        if (/^https?:\/\/\S+/i.test(value)) submit(value)
+        if (/^https?:\/\/\S+/i.test(value)) submitRef.current(value)
         else pushToast('Panoda bir bağlantı yok.', 'warn')
       })
     }
-  }, [menuAction, submit, pushToast])
+  }, [menuAction, pushToast])
+
+  useEffect(() => {
+    if (
+      (view === 'shows' && state?.settings.trackShows === false) ||
+      (view === 'vault' && state?.settings.vaultEnabled === false)
+    ) {
+      setView('home')
+    }
+  }, [view, state?.settings.trackShows, state?.settings.vaultEnabled])
 
   /* ---- drag and drop ----------------------------------------------------- */
 

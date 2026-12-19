@@ -265,6 +265,18 @@ function migrateCookieBrowser() {
   )
 }
 
+function resetSettings() {
+  commit((s) => {
+    const updateTokenSealed = s.settings.updateTokenSealed || ''
+    s.settings = {
+      ...defaultSettings(),
+      updateTokenSealed,
+      settingsRev: 3,
+    }
+  })
+  return state.settings
+}
+
 function getState() {
   return state
 }
@@ -467,12 +479,21 @@ function forgetFile(filePath) {
 /** Keep the history attached to a file that was found under a new path. */
 function moveFileKey(from, to) {
   if (!from || !to || from === to) return
+  const wantFrom = `file:${from}`.normalize('NFC')
+  const wantTo = `file:${to}`
   commit((s) => {
     for (const map of [s.positions, s.watched, s.delays]) {
-      if (map[`file:${from}`] !== undefined && map[`file:${to}`] === undefined) {
-        map[`file:${to}`] = map[`file:${from}`]
+      if (map[wantTo] === undefined && map[`file:${from}`] !== undefined) {
+        map[wantTo] = map[`file:${from}`]
+      } else if (map[wantTo] === undefined) {
+        const match = Object.keys(map).find((k) => k.normalize('NFC') === wantFrom)
+        if (match) map[wantTo] = map[match]
       }
-      delete map[`file:${from}`]
+      for (const k of Object.keys(map)) {
+        if (k === `file:${from}` || k.normalize('NFC') === wantFrom) {
+          if (k !== wantTo) delete map[k]
+        }
+      }
     }
   })
 }
@@ -546,6 +567,7 @@ module.exports = {
   forgetFile,
   moveFileKey,
   defaultSettings,
+  resetSettings,
   recoveryNotice: () => recoveryNotice,
   backup: () => { flush(); return libraryBackup.snapshot(stateFile) },
 }

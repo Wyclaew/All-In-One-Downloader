@@ -16,6 +16,7 @@ test.after(() => { downloader.killAll(); fs.rmSync(root, { recursive: true, forc
 test('recover only temporary network errors; do not retry login, DRM or disk errors', () => {
   assert.equal(failureKind(Object.assign(new Error('aborted'), { code: 'ECONNRESET' })), 'network')
   assert.equal(failureKind({ code: 'ABORTED' }), 'aborted')
+  assert.equal(failureKind({ code: 'AUDIO_LANGUAGE_UNAVAILABLE', message: 'İstenen Türkçe ses bulunamadı' }), 'permanent')
   assert.equal(failureKind(new Error('HTTP Error 403')), 'expired')
   assert.equal(failureKind(new Error('HTTP Error 429: Too many requests')), 'busy')
   assert.equal(failureKind(new Error('Login required')), 'auth')
@@ -98,4 +99,95 @@ test('yt-dlp receives an explicit route for direct and proxied jobs while Tor is
     assert.ok(args.includes('--proxy'))
     assert.equal(args[args.indexOf('--proxy') + 1], useProxy ? settings.proxyUrl : '')
   }
+})
+
+test('remove on a paused download cleans ownDestPath partial and cache artifacts on disk', () => {
+  const path = require('path')
+  const targets = require('../electron/lib/download-targets')
+  const outDir = path.join(root, 'paused-remove')
+  fs.mkdirSync(outDir, { recursive: true })
+  const id = 'paused-remove-1'
+  const ownDestPath = targets.reserve({ dir: outDir, base: 'Sample', ext: 'mp4', id })
+  const segDir = `${ownDestPath}.segments`
+  fs.mkdirSync(segDir, { recursive: true })
+  fs.writeFileSync(path.join(segDir, 'plan.json'), JSON.stringify({ magic: 'AIO_HLS1', completed: {} }))
+  fs.writeFileSync(`${ownDestPath}.part`, 'partial')
+  fs.writeFileSync(`${ownDestPath}.part.parts`, 'journal')
+
+  store.getState().downloads = [{ id, status: 'paused', ownDestPath, filePath: null }]
+  downloader.remove(id)
+
+  assert.equal(store.getState().downloads.length, 0)
+  assert.equal(fs.existsSync(ownDestPath + '.part'), false)
+  assert.equal(fs.existsSync(ownDestPath + '.part.parts'), false)
+  assert.equal(fs.existsSync(segDir), false)
+  assert.equal(fs.existsSync(`${ownDestPath}.aio-owner`), false)
+})
+
+test('pause escalates SIGTERM to SIGKILL after 1500ms and clears killTimer across fast pause-resume', async (t) => {
+  const path = require('path')
+  const outDir = path.join(root, 'pause-sigkill')
+  fs.mkdirSync(outDir, { recursive: true })
+  const attempts = []
+  let activeReject = null
+  delete require.cache[require.resolve('../electron/lib/downloader.js')]
+  const freshDownloader = load('electron/lib/downloader.js', {
+    './ownengine': {
+      transfer: ({ onHandle }) => new Promise((_resolve, reject) => {
+        const signals = []
+        activeReject = reject
+        attempts.push({ signals, reject })
+        onHandle({ kill: (sig) => { signals.push(sig) } })
+      }),
+    },
+  })
+  t.after(() => freshDownloader.killAll())
+
+  Object.assign(store.getState().settings, {
+    downloadDir: outDir,
+    autoStartDownloads: false,
+    useYtdlp: false,
+    concurrency: 2,
+    protectDiskSpace: false,
+  })
+  store.getState().downloads = []
+
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+
+  // 1. Hung child receives SIGTERM on pause and SIGKILL after 1500ms
+  const dl1 = freshDownloader.enqueue({ url: 'https://example.test/hang', title: 'hang' })
+  freshDownloader.pumpQueue()
+  for (let i = 0; i < 10 && attempts.length < 1; i++) await Promise.resolve()
+  assert.equal(attempts.length, 1)
+
+  freshDownloader.pause(dl1.id)
+  assert.deepEqual(attempts[0].signals, ['SIGTERM'])
+  t.mock.timers.tick(1550)
+  assert.deepEqual(attempts[0].signals, ['SIGTERM', 'SIGKILL'])
+  attempts[0].reject(Object.assign(new Error('Aktarım durduruldu.'), { code: 'ABORTED' }))
+  for (let i = 0; i < 10 && dl1.status !== 'paused'; i++) await Promise.resolve()
+  assert.equal(dl1.status, 'paused')
+
+  // 2. Fast pause -> settle -> resume never sends SIGKILL to old or new job
+  const dl2 = freshDownloader.enqueue({ url: 'https://example.test/fast', title: 'fast' })
+  freshDownloader.pumpQueue()
+  for (let i = 0; i < 10 && attempts.length < 2; i++) await Promise.resolve()
+  assert.equal(attempts.length, 2)
+
+  freshDownloader.pause(dl2.id)
+  assert.deepEqual(attempts[1].signals, ['SIGTERM'])
+  attempts[1].reject(Object.assign(new Error('Aktarım durduruldu.'), { code: 'ABORTED' }))
+  for (let i = 0; i < 10 && dl2.status !== 'paused'; i++) await Promise.resolve()
+  assert.equal(dl2.status, 'paused')
+
+  freshDownloader.resume(dl2.id)
+  for (let i = 0; i < 10 && attempts.length < 3; i++) await Promise.resolve()
+  assert.equal(attempts.length, 3)
+
+  t.mock.timers.tick(2000)
+  assert.deepEqual(attempts[1].signals, ['SIGTERM'])
+  assert.deepEqual(attempts[2].signals, [])
+  assert.equal(dl2.status, 'running')
+  activeReject(Object.assign(new Error('done'), { code: 'ABORTED' }))
+  for (let i = 0; i < 10; i++) await Promise.resolve()
 })

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { Btn, Empty } from '../components/ui'
 import type { ShowSummary } from '../types'
@@ -13,10 +13,19 @@ const code = (season: number, episode: number) =>
 export default function Shows({ onToast }: { onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'error') => void }) {
   const [shows, setShows] = useState<ShowSummary[] | null>(null)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const refresh = useCallback(async () => {
     setBusy(true)
     const result = await api.showsRefresh()
+    if (!mountedRef.current) return
     setBusy(false)
     if (!result) return
     setShows(result.shows)
@@ -24,15 +33,19 @@ export default function Shows({ onToast }: { onToast: (text: string, tone?: 'inf
   }, [onToast])
 
   useEffect(() => {
+    let alive = true
     api.showsList().then((list) => {
-      if (!list) return
+      if (!alive || !list) return
       setShows(list)
       if (list.some((s) => !s.checked)) void refresh()
     })
     // Silent on purpose: Show Tracker being closed is a normal state, not an error.
     api.showsSync().then((list) => {
-      if (list) setShows(list)
+      if (alive && list) setShows(list)
     })
+    return () => {
+      alive = false
+    }
   }, [refresh])
 
   if (shows && !shows.length) {
@@ -63,12 +76,27 @@ function ShowCard({ show, onChange }: { show: ShowSummary; onChange: (list: Show
   const [editing, setEditing] = useState(false)
   const [query, setQuery] = useState(show.query)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setQuery(show.query)
+  }, [show.query])
+
   const missing = show.seasons.reduce((sum, s) => sum + s.missing.length, 0)
   const watchedLabel = show.total ? `İzlenen ${show.watched}/${show.total}` : `İzlenen ${show.watched}`
 
   async function rematch() {
+    if (busy || !query.trim()) return
     setBusy(true)
     const list = await api.showsRematch({ name: show.name, query })
+    if (!mountedRef.current) return
     setBusy(false)
     if (!list) return
     onChange(list)
@@ -99,7 +127,18 @@ function ShowCard({ show, onChange }: { show: ShowSummary; onChange: (list: Show
       </header>
       {editing ? (
         <div className="show-rematch">
-          <input className="input" aria-label="TVmaze'de aranacak ad" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input
+            className="input"
+            aria-label="TVmaze'de aranacak ad"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void rematch()
+              }
+            }}
+          />
           <Btn size="sm" disabled={busy || !query.trim()} onClick={rematch}>Ara</Btn>
         </div>
       ) : null}

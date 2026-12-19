@@ -15,21 +15,57 @@ const localRequire = createRequire(file)
 function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aio-player-test-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const subtitles = { ...localRequire('./subtitles'), storeDirFor: () => path.join(root, 'subtitles') }
+  const baseSubtitles = localRequire('./subtitles')
+  const subtitles = { ...baseSubtitles, storeDirFor: () => path.join(root, 'subtitles'), ...(options.subtitles || {}) }
+  const windows = []
+  const handlers = new Map()
+  const listeners = new Map()
+  let nextWinId = 1
+  class FakeBrowserWindow extends EventEmitter {
+    constructor() {
+      super()
+      this.destroyed = false
+      this.shown = false
+      this.focused = false
+      this.webContents = {
+        id: nextWinId++,
+        reloaded: 0,
+        reload() { this.reloaded += 1 },
+        send() {},
+        setWindowOpenHandler() {},
+        on() {},
+      }
+      windows.push(this)
+    }
+    isDestroyed() { return this.destroyed }
+    show() { this.shown = true }
+    focus() { this.focused = true }
+    close() { this.emit('closed') }
+    destroy() { this.destroyed = true; this.emit('closed') }
+    async loadFile() {}
+    static getAllWindows() { return windows }
+  }
+  const ipcMain = {
+    handle: (ch, fn) => handlers.set(ch, fn),
+    on: (ch, fn) => listeners.set(ch, fn),
+  }
+  const storeMock = options.store || { getState: () => ({ downloads: [], settings: {}, shows: {}, watched: {} }) }
   const module = { exports: {} }
   vm.runInNewContext(source, {
     module, exports: module.exports, __dirname: path.dirname(file), process, Buffer, Response,
     AbortController, setTimeout, clearTimeout,
+    fetch: options.fetch || (async () => ({ ok: false, status: 503, json: async () => ({}) })),
     require: (name) => {
-      if (name === 'electron') return { BrowserWindow: {}, ipcMain: {}, protocol: {}, shell: {} }
+      if (name === 'electron') return { BrowserWindow: FakeBrowserWindow, ipcMain, protocol: { handle() {}, registerSchemesAsPrivileged() {} }, shell: {}, clipboard: {} }
       if (name === './binaries') return { ffmpegPath: () => options.spawn ? 'synthetic-ffmpeg' : null, ffprobePath: () => options.execFile ? 'synthetic-ffprobe' : null, toolEnv: () => ({}) }
-      if (name === './store') return { getState: () => ({ downloads: [] }) }
+      if (name === './store') return storeMock
       if (name === './subtitles') return subtitles
+      if (name === './vault') return options.vault || { streamSource: async () => ({ name: 'v.mp4', size: 0, read: () => null }), touch() {} }
       if (name === 'child_process') return { spawn: options.spawn, execFile: options.execFile }
       return localRequire(name)
     },
   }, { filename: file })
-  return { player: module.exports, root }
+  return { player: module.exports, root, windows, handlers, listeners }
 }
 
 test('subtitle parser keeps fractional/overlapping cues and rejects invalid times and WebVTT comments', (t) => {
@@ -261,4 +297,304 @@ test('closing the player invalidates a completed packet scan and malformed huge 
   child.stdout.emit('data', Buffer.alloc(65537, 65))
   await assert.rejects(huge, /okunamadı/)
   assert.equal(child.kills, 1)
+})
+
+test('macOS NFD vs NFC paths match across open, openFiles, adoptShowProgress, reportToShowTracker, and takeSubtitle', async (t) => {
+  const nfcName = 'Dizi Şey S01E01.mp4'.normalize('NFC')
+  const adopted = []
+  const reported = []
+  let filePathNfc = ''
+  let filePathNfd = ''
+  const state = {
+    downloads: [],
+    shows: {},
+    watched: {},
+    positions: {},
+    delays: {},
+    settings: { subtitleLangs: 'tr', subtitleApiKey: 'key', showTrackerSync: true },
+  }
+  const storeMock = {
+    getState: () => state,
+    commit: (fn) => fn(state),
+    adoptProgress: (key, remote) => { adopted.push({ key, remote }); return true },
+    pulledPositionOf: () => null,
+    positionOf: () => 0,
+    delayOf: () => 0,
+    rememberPosition() {},
+  }
+  let createdSubPath = ''
+  const { player, root, windows, handlers, listeners } = fixture(t, {
+    store: storeMock,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/library')) {
+        return new Response(JSON.stringify({
+          version: 1,
+          updatedAt: Date.now(),
+          shows: [{
+            title: 'Dizi Şey',
+            tmdbId: null,
+            episodes: [{ season: 1, episode: 1, positionSeconds: 42, durationSeconds: 200, updatedAt: 1000, watched: false }],
+          }],
+        }), { status: 200 })
+      }
+      if (String(url).endsWith('/progress')) {
+        reported.push(JSON.parse(init.body))
+        return { ok: true, status: 200 }
+      }
+      return { ok: false, status: 404 }
+    },
+    subtitles: {
+      search: async () => ({
+        results: [{ fileId: 101, fileName: 'sub.srt', language: 'tr', hashMatch: true }],
+        parsed: {},
+        hashed: false,
+      }),
+      apply: async ({ videoPath }) => {
+        const subDir = path.join(root, 'subtitles')
+        fs.mkdirSync(subDir, { recursive: true })
+        createdSubPath = path.join(subDir, 'Dizi.tr.srt')
+        fs.writeFileSync(createdSubPath, '1\n00:00:01,000 --> 00:00:02,000\nMerhaba\n', 'utf8')
+        assert.ok(videoPath)
+        return { path: createdSubPath, synced: false, embedded: false, notes: [] }
+      },
+    },
+  })
+
+  filePathNfc = path.join(root, nfcName)
+  filePathNfd = filePathNfc.normalize('NFD')
+  assert.notEqual(filePathNfc, filePathNfd)
+  fs.writeFileSync(filePathNfc, 'video-bytes')
+  const download = { id: 'dl-1', filePath: filePathNfd, series: 'Dizi Şey', season: 1, episode: 1 }
+  state.downloads.push(download)
+
+  player.registerIpc()
+  await player.open({ file: filePathNfc, title: 'Dizi Şey' })
+  assert.equal(windows.length, 1)
+  assert.equal(player.openFiles().has(filePathNfc), true)
+
+  if (fs.existsSync(filePathNfd)) {
+    await player.open({ file: filePathNfd, title: 'Dizi Şey' })
+    assert.equal(windows.length, 1)
+    assert.equal(windows[0].shown, true)
+  }
+
+  const event = { sender: windows[0].webContents }
+  await handlers.get('player:boot')(event)
+  assert.equal(adopted.length, 1)
+  assert.equal(adopted[0].remote.positionSeconds, 42)
+
+  listeners.get('player:position')(event, { seconds: 90, duration: 200 })
+  assert.equal(reported.length, 1)
+  assert.equal(reported[0].title, 'Dizi Şey S01E01')
+  assert.equal(reported[0].playing, true)
+
+  await handlers.get('player:searchSubtitles')(event, 'tr')
+  const subResult = await handlers.get('player:takeSubtitle')(event, 101)
+  assert.equal(subResult.ok, true)
+  assert.equal(download.subtitlePath, createdSubPath)
+  assert.equal(download.subtitleLanguage, 'tr')
+  assert.equal(fs.existsSync(createdSubPath), true)
+
+  player.closeFile(filePathNfd)
+  assert.equal(player.openFiles().size, 0)
+})
+
+test('switchTo reports Show Tracker stop for outgoing episode before switching to next episode', async (t) => {
+  const reported = []
+  const state = {
+    downloads: [],
+    shows: {},
+    watched: {},
+    positions: {},
+    delays: {},
+    settings: { showTrackerSync: true },
+  }
+  const storeMock = {
+    getState: () => state,
+    commit: (fn) => fn(state),
+    adoptProgress: () => false,
+    pulledPositionOf: () => null,
+    positionOf: () => 0,
+    delayOf: () => 0,
+    rememberPosition() {},
+  }
+  const { player, root, windows, handlers, listeners } = fixture(t, {
+    store: storeMock,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/progress')) {
+        reported.push(JSON.parse(init.body))
+        return { ok: true, status: 200 }
+      }
+      return { ok: false, status: 503 }
+    },
+  })
+  const ep1 = path.join(root, 'Show.S01E01.mp4')
+  const ep2 = path.join(root, 'Show.S01E02.mp4')
+  fs.writeFileSync(ep1, 'ep1')
+  fs.writeFileSync(ep2, 'ep2')
+  state.downloads.push(
+    { id: '1', filePath: ep1, series: 'Show', season: 1, episode: 1 },
+    { id: '2', filePath: ep2, series: 'Show', season: 1, episode: 2 }
+  )
+
+  player.registerIpc()
+  await player.open({ file: ep1, title: 'Show S01E01' })
+  const event = { sender: windows[0].webContents }
+  await handlers.get('player:boot')(event)
+  listeners.get('player:position')(event, { seconds: 120, duration: 600 })
+  assert.equal(reported.length, 1)
+  assert.equal(reported[0].playing, true)
+
+  const switched = await handlers.get('player:next')(event)
+  assert.equal(path.basename(switched.path), 'Show.S01E02.mp4')
+  assert.equal(windows[0].webContents.reloaded, 1)
+  assert.equal(reported.length, 2)
+  assert.equal(reported[1].title, 'Show S01E01')
+  assert.equal(reported[1].playing, false)
+  assert.equal(reported[1].positionSeconds, 120)
+
+  windows[0].close()
+})
+
+test('takeSubtitle cleans vaulted temp subtitle file and aio-sub-* directory on success, parse error, and abort', async (t) => {
+  const createdDirs = []
+  let mode = 'valid'
+  let closeDuringApply = null
+  const state = {
+    downloads: [],
+    shows: {},
+    watched: {},
+    positions: {},
+    delays: {},
+    settings: { subtitleLangs: 'tr', subtitleApiKey: 'key', showTrackerSync: false },
+  }
+  const storeMock = {
+    getState: () => state,
+    commit: (fn) => fn(state),
+    adoptProgress: () => false,
+    pulledPositionOf: () => null,
+    positionOf: () => 0,
+    delayOf: () => 0,
+    rememberPosition() {},
+  }
+  const { player, windows, handlers } = fixture(t, {
+    store: storeMock,
+    vault: {
+      streamSource: async () => ({ name: 'secret.mp4', size: 10, read: () => null }),
+      touch() {},
+    },
+    subtitles: {
+      search: async () => ({
+        results: [{ fileId: 202, fileName: 'vault.srt', language: 'tr', hashMatch: true }],
+        parsed: {},
+        hashed: false,
+      }),
+      apply: async ({ videoPath, fileId }) => {
+        assert.equal(videoPath, null)
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aio-sub-'))
+        createdDirs.push(dir)
+        const subPath = path.join(dir, `subtitle-${fileId}.srt`)
+        fs.writeFileSync(
+          subPath,
+          mode === 'valid' ? '1\n00:00:01,000 --> 00:00:02,000\nGizli\n' : 'not valid subtitle cues',
+          { mode: 0o600 }
+        )
+        if (closeDuringApply) closeDuringApply()
+        return { path: subPath, synced: false, embedded: false, notes: [] }
+      },
+    },
+  })
+
+  player.registerIpc()
+  await player.openVault('vault-1')
+  const event = { sender: windows[0].webContents }
+  await handlers.get('player:boot')(event)
+  await handlers.get('player:searchSubtitles')(event, 'tr')
+
+  // 1. Valid vaulted subtitle: succeeds and removes temp file + aio-sub-* directory
+  mode = 'valid'
+  const okRes = await handlers.get('player:takeSubtitle')(event, 202)
+  assert.equal(okRes.ok, true)
+  assert.equal(fs.existsSync(createdDirs[0]), false)
+
+  // 2. Unparseable vaulted subtitle: fails cleanly and still removes temp file + aio-sub-* directory
+  mode = 'invalid'
+  const badRes = await handlers.get('player:takeSubtitle')(event, 202)
+  assert.equal(badRes.ok, false)
+  assert.equal(fs.existsSync(createdDirs[1]), false)
+
+  // 3. Session closed/aborted while apply is in flight: removes temp file + aio-sub-* directory
+  mode = 'valid'
+  closeDuringApply = () => windows[0].close()
+  const abortedRes = await handlers.get('player:takeSubtitle')(event, 202)
+  assert.equal(abortedRes.ok, false)
+  assert.equal(fs.existsSync(createdDirs[2]), false)
+})
+
+test('closing a player window sends exactly one playing:false report and inspectFileTiming sends none', async (t) => {
+  const reported = []
+  const state = {
+    downloads: [],
+    shows: {},
+    watched: {},
+    positions: {},
+    delays: {},
+    settings: { showTrackerSync: true },
+  }
+  const storeMock = {
+    getState: () => state,
+    commit: (fn) => fn(state),
+    adoptProgress: () => false,
+    pulledPositionOf: () => null,
+    positionOf: () => 0,
+    delayOf: () => 0,
+    rememberPosition() {},
+  }
+  const { player, root, windows, handlers, listeners } = fixture(t, {
+    store: storeMock,
+    execFile: (_bin, _args, _opts, done) => done(null, JSON.stringify({
+      streams: [
+        { index: 0, codec_type: 'video', codec_name: 'h264', avg_frame_rate: '24/1' },
+        { index: 1, codec_type: 'audio', codec_name: 'aac', sample_rate: '48000' },
+      ],
+      chapters: [],
+    })),
+    spawn: () => {
+      const child = fakeChild()
+      queueMicrotask(() => {
+        child.stdout.emit('data', Buffer.from(`${packet(0, 0, 1 / 24)}\n${packet(1, 0, 1024 / 48000)}\n`))
+        child.emit('close', 0)
+      })
+      return child
+    },
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/progress')) {
+        reported.push(JSON.parse(init.body))
+        return { ok: true, status: 200 }
+      }
+      return { ok: false, status: 503 }
+    },
+  })
+
+  const ep1 = path.join(root, 'SingleStop.S01E01.mp4')
+  fs.writeFileSync(ep1, 'ep1-bytes')
+  state.downloads.push({ id: 'single-1', filePath: ep1, series: 'SingleStop', season: 1, episode: 1 })
+
+  player.registerIpc()
+  await player.open({ file: ep1, title: 'SingleStop S01E01' })
+  const event = { sender: windows[0].webContents }
+  await handlers.get('player:boot')(event)
+  listeners.get('player:position')(event, { seconds: 85, duration: 500 })
+  assert.equal(reported.length, 1)
+  assert.equal(reported[0].playing, true)
+
+  windows[0].close()
+  const stops = reported.filter((r) => r.playing === false)
+  assert.equal(stops.length, 1)
+  assert.equal(stops[0].positionSeconds, 85)
+  assert.equal(reported.length, 2)
+
+  const timing = await player.inspectFileTiming(ep1)
+  assert.equal(timing.kind, 'regular')
+  assert.equal(reported.length, 2)
 })

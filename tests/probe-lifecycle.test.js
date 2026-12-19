@@ -4,13 +4,14 @@ const assert = require('node:assert/strict')
 const fs = require('fs')
 const { root, load } = require('./helpers.cjs')
 const state = { sources: [], items: [], downloads: [], settings: { useYtdlp: false, useResolver: true, enrichLimit: 5, proxyUrl: 'socks5://127.0.0.1:9061' } }
+let onCommit = null
 const store = {
-  getState: () => state, commit: (fn) => fn(state),
+  getState: () => state, commit: (fn) => { const out = fn(state); onCommit?.(state); return out },
   findSource: (id) => state.sources.find((s) => s.id === id), findItem: (id) => state.items.find((i) => i.id === id),
   itemsOfSource: (id) => state.items.filter((i) => i.sourceId === id), getHostProfile: () => null,
   rememberHostProfile() {}, toast() {},
 }
-let failNetwork = false, blockMetadata = false, seenProxy = '', aborted = false, delayAbort = false, inspectNetwork = null
+let failNetwork = false, blockMetadata = false, seenProxy = '', aborted = false, delayAbort = false, inspectNetwork = null, describeCalls = 0
 const heldCookies = new Set()
 const probe = load('electron/lib/probe.js', {
   './store': store,
@@ -22,6 +23,7 @@ const probe = load('electron/lib/probe.js', {
     assistedCapture: async () => null,
   },
   './mediainfo': { describeStream: async (_url, opts) => {
+    describeCalls += 1
     if (blockMetadata) await new Promise((resolve, reject) => {
       opts.signal.addEventListener('abort', () => { aborted = true; if (delayAbort) setTimeout(() => reject(new Error('aborted')), 60); else reject(new Error('aborted')) }, { once: true })
     })
@@ -109,4 +111,32 @@ test('rescans retain the previous cookie before removing items and release it af
     assert.equal(heldCookies.has(jar), false)
   }
   inspectNetwork = null; failNetwork = false
+})
+
+test('enrich refuses to run on canceled, error, or empty sources for both force=false and force=true', async () => {
+  for (const terminalStatus of ['canceled', 'error', 'empty']) {
+    const source = probe.createSource(`https://site.example.test/${terminalStatus}`, { useProxy: false })
+    source.enriching = 0
+    const beforeCalls = describeCalls
+
+    // force === false via probeUrl -> applyResolution -> enrichResolved when status flips concurrently
+    onCommit = () => {
+      if (source.status === 'ready') source.status = terminalStatus
+    }
+    try {
+      await probe.probeUrl(source.url, { sourceId: source.id })
+      await new Promise((r) => setTimeout(r, 15))
+    } finally {
+      onCommit = null
+    }
+    assert.equal(source.status, terminalStatus)
+    assert.equal(source.enriching, 0)
+    assert.equal(describeCalls, beforeCalls)
+
+    // force === true via refreshMetadata on non-ready source
+    const result = await probe.refreshMetadata(source.id)
+    assert.equal(result, false)
+    assert.equal(source.enriching, 0)
+    assert.equal(describeCalls, beforeCalls)
+  }
 })

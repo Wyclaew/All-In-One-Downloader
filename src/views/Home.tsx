@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import * as fmt from '../format'
 import { T } from '../strings'
@@ -91,7 +91,8 @@ export default function Home({ state, downloads, category, query, onToast, onOpe
     const entries: { key: string; name?: string; episodes: Download[] }[] = []
     for (const d of grid) {
       if (!state.settings.groupEpisodes || !d.series) { entries.push({ key: d.id, episodes: [d] }); continue }
-      const key = d.series.normalize('NFKC').toLocaleLowerCase('tr').trim()
+      const key = d.series.normalize('NFKC').toLocaleLowerCase('tr').replace(/ı/g, 'i').replace(/\s+/g, ' ').trim()
+      if (!key) { entries.push({ key: d.id, episodes: [d] }); continue }
       let group = grouped.get(key)
       if (!group) {
         group = { name: d.series, episodes: [] }; grouped.set(key, group)
@@ -126,6 +127,14 @@ export default function Home({ state, downloads, category, query, onToast, onOpe
     onSubtitle: (d: Download) => setSubtitleFor(d),
     onToast,
     onCollection: (d: Download) => { setCollectionFor(d); setCollectionName(d.series || '') },
+  }
+
+  const saveCollection = async () => {
+    if (!collectionFor || savingCollection) return
+    setSavingCollection(true)
+    const res = await api.setDownloadSeries(collectionFor.id, collectionName.trim() || null)
+    setSavingCollection(false)
+    if (res) setCollectionFor(null)
   }
 
   return (
@@ -200,17 +209,36 @@ export default function Home({ state, downloads, category, query, onToast, onOpe
       </section>
 
       {collectionFor ? (
-        <Modal title="Dizi veya koleksiyon" footer={null} onClose={() => setCollectionFor(null)}>
+        <Modal
+          title="Dizi veya koleksiyon"
+          onClose={() => !savingCollection && setCollectionFor(null)}
+          footer={
+            <>
+              <Btn disabled={savingCollection} onClick={() => setCollectionFor(null)}>
+                {T.confirm.cancel}
+              </Btn>
+              <Btn variant="primary" spinning={savingCollection} disabled={savingCollection} onClick={saveCollection}>
+                {T.common.save}
+              </Btn>
+            </>
+          }
+        >
           <p className="hint">Aynı adı verdiğin videolar ana sayfada birlikte görünür. Boş bırakırsan bu video gruptan çıkar.</p>
           <label className="vault-field"><span>Koleksiyon adı</span>
-            <input className="input" value={collectionName} autoFocus maxLength={160} onChange={(e) => setCollectionName(e.target.value)} />
+            <input
+              className="input"
+              value={collectionName}
+              autoFocus
+              maxLength={160}
+              onChange={(e) => setCollectionName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void saveCollection()
+                }
+              }}
+            />
           </label>
-          <Btn variant="primary" spinning={savingCollection} disabled={savingCollection} onClick={async () => {
-            setSavingCollection(true)
-            const res = await api.setDownloadSeries(collectionFor.id, collectionName.trim() || null)
-            setSavingCollection(false)
-            if (res) setCollectionFor(null)
-          }}>Kaydet</Btn>
         </Modal>
       ) : null}
       {subtitleFor ? (
@@ -246,6 +274,9 @@ function Card({
 }) {
   const local = useFileThumb(d.audioOnly ? null : d.filePath, d.duration)
   const [remoteFailed, setRemoteFailed] = useState(false)
+  useEffect(() => {
+    setRemoteFailed(false)
+  }, [d.thumbnail])
   const key = d.filePath ? `file:${d.filePath}` : ''
   const pos = key ? positions[key] : undefined
   const done = !!(key && watched[key])

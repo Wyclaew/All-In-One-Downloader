@@ -111,3 +111,13 @@ test('checking during an update cannot overwrite its downloading state', { skip:
   releaseGate(); gate = null
   await assert.rejects(work, /SHA-512/)
 })
+
+test('updater.stop clears scheduled startup and polling timers cleanly', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const before = apiCount
+  updater.schedule()
+  updater.stop()
+  t.mock.timers.tick(7 * 3600 * 1000)
+  await Promise.resolve()
+  assert.equal(apiCount, before)
+})
