@@ -1,3 +1,11 @@
+## 0.18.2 — kararlılık, yol eşleşmesi ve arayüz iyileştirmeleri
+
+İndirici duraklatma/yeniden deneme ve kısmi dosya temizliği, HLS
+`#EXT-X-MEDIA-SEQUENCE` ve şifre çözme öncesi doğrulamaları, altyazı iptal
+desteği ile kasalı geçici dizin güvenliği, macOS NFD/NFC yol eşleşmesi,
+Show Tracker durdurma bildirimi, ayar taslak/kısayolları, Türkçe arama uyumu
+ve sınırlı küçük resim önbelleği iyileştirildi; `main` dalına CI kontrolü eklendi.
+
 ## 0.18.1 — iki yönlü Show Tracker senkronu
 
 Türkçe ve İngilizce ses seçimleri artık sıkıdır; istenen dil doğrulanamazsa

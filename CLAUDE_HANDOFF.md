@@ -1,4 +1,10 @@
-# Claude için güncel devir notu — 0.18.1
+# Claude için güncel devir notu — 0.18.2
+
+19 Aralık 2026. İndirici, HLS, altyazı, macOS NFD/NFC yol eşleşmesi, Show Tracker,
+userscripts, updater, ayarlar ve küçük resim önbelleği düzeltmeleri ile `ci.yml`
+eklendi; 317 test geçti.
+
+## 0.18.1
 
 1 Kasım 2026. `electron/lib/show-tracker-sync.js` Show Tracker `GET /library` verisini
 çeker; en yeni `updatedAt` kazanır, kasa dışarıda. 297 test; sahte sunucuyla smoke.
