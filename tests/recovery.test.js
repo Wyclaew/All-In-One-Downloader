@@ -153,6 +153,8 @@ test('pause escalates SIGTERM to SIGKILL after 1500ms and clears killTimer acros
   store.getState().downloads = []
 
   t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sigTerm = process.platform === 'win32' ? undefined : 'SIGTERM'
+  const sigKill = process.platform === 'win32' ? undefined : 'SIGKILL'
 
   // 1. Hung child receives SIGTERM on pause and SIGKILL after 1500ms
   const dl1 = freshDownloader.enqueue({ url: 'https://example.test/hang', title: 'hang' })
@@ -161,9 +163,9 @@ test('pause escalates SIGTERM to SIGKILL after 1500ms and clears killTimer acros
   assert.equal(attempts.length, 1)
 
   freshDownloader.pause(dl1.id)
-  assert.deepEqual(attempts[0].signals, ['SIGTERM'])
+  assert.deepEqual(attempts[0].signals, [sigTerm])
   t.mock.timers.tick(1550)
-  assert.deepEqual(attempts[0].signals, ['SIGTERM', 'SIGKILL'])
+  assert.deepEqual(attempts[0].signals, [sigTerm, sigKill])
   attempts[0].reject(Object.assign(new Error('Aktarım durduruldu.'), { code: 'ABORTED' }))
   for (let i = 0; i < 10 && dl1.status !== 'paused'; i++) await Promise.resolve()
   assert.equal(dl1.status, 'paused')
@@ -175,7 +177,7 @@ test('pause escalates SIGTERM to SIGKILL after 1500ms and clears killTimer acros
   assert.equal(attempts.length, 2)
 
   freshDownloader.pause(dl2.id)
-  assert.deepEqual(attempts[1].signals, ['SIGTERM'])
+  assert.deepEqual(attempts[1].signals, [sigTerm])
   attempts[1].reject(Object.assign(new Error('Aktarım durduruldu.'), { code: 'ABORTED' }))
   for (let i = 0; i < 10 && dl2.status !== 'paused'; i++) await Promise.resolve()
   assert.equal(dl2.status, 'paused')
@@ -185,7 +187,7 @@ test('pause escalates SIGTERM to SIGKILL after 1500ms and clears killTimer acros
   assert.equal(attempts.length, 3)
 
   t.mock.timers.tick(2000)
-  assert.deepEqual(attempts[1].signals, ['SIGTERM'])
+  assert.deepEqual(attempts[1].signals, [sigTerm])
   assert.deepEqual(attempts[2].signals, [])
   assert.equal(dl2.status, 'running')
   activeReject(Object.assign(new Error('done'), { code: 'ABORTED' }))
