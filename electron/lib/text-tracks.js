@@ -54,12 +54,28 @@ const PAGE_TEXT_TRACKS = `(() => {
   const tracks = [];
   const take = (t) => { if (t) tracks.push({ url: t.file || t.src || t.url, lang: t.srclang || t.language || t.lang, name: t.label || t.name, kind: t.kind || t.type, forced: t.forced === true }); };
   try { document.querySelectorAll('track').forEach(take); } catch {}
+  try {
+    if (document.body && typeof document.createTreeWalker === 'function') {
+      const walker = document.createTreeWalker(document.body, 1);
+      let node = walker.nextNode(), count = 0;
+      while (node && count < 1500 && tracks.length < 40) {
+        count += 1;
+        if (node.shadowRoot && typeof node.shadowRoot.querySelectorAll === 'function') {
+          try { node.shadowRoot.querySelectorAll('track').forEach(take); } catch {}
+        }
+        node = walker.nextNode();
+      }
+    }
+  } catch {}
   try { (window.jwplayer?.()?.getPlaylist?.() || []).forEach(p => (p.tracks || []).forEach(take)); } catch {}
   try {
     const players = window.videojs?.getPlayers?.() || {};
     Object.values(players).forEach(p => { const ts = p.remoteTextTrackEls?.() || []; for (let i=0;i<ts.length;i++) take(ts[i]); });
   } catch {}
   try { (window.plyr?.source?.tracks || []).forEach(take); } catch {}
+  try { if (typeof window.art?.subtitle?.url === 'string') take({ url: window.art.subtitle.url, lang: window.art.subtitle.lang, name: window.art.subtitle.name, kind: 'subtitles' }); } catch {}
+  try { if (window.dp?.options?.subtitle?.url) take({ url: window.dp.options.subtitle.url, lang: window.dp.options.subtitle.lang, kind: 'subtitles' }); } catch {}
+  try { (window.hls?.subtitleTracks || []).forEach(take); } catch {}
   return tracks.slice(0, 40);
 })()`
 

@@ -1,4 +1,17 @@
-# Claude için güncel devir notu — 0.18.2
+# Claude için güncel devir notu — 0.18.3
+
+20 Aralık 2026. Çözümleyici `electron/lib/resolver/*` altında 10 modüle ayrıldı
+(`context`, `contracts`, `decoders`, `embeds`, `site-recipes`, `candidate-store`,
+`browser-session`, `static-engine`, `browser-engine`, `pipeline`) ve `electron/lib/resolver.js`
+geriye dönük uyumlu facade olarak korundu. `electron/resolver-preload.js` (`document_start`),
+`electron/lib/ytdlp-strategy.js`, `electron/lib/external-extractors.js`, Chromium TLS
+statik geri dönüşü, paralel statik + `yt-dlp` yarışı, host başarısızlık sıfırlaması,
+2. aşama CDP taraması, paket yöneticisi duyarlı `yt-dlp` güncellemesi, çerezli ISO-BMFF
+`moov`/pipe-`ffprobe`, LRU çerez önbelleği, ikili `fetchTextOnce` erken kesmesi,
+`userscripts` `mtime` önbelleği ve `useThroughput` boşta çizim düzeltmesi eklendi;
+349/349 test geçti.
+
+## 0.18.2
 
 19 Aralık 2026. İndirici, HLS, altyazı, macOS NFD/NFC yol eşleşmesi, Show Tracker,
 userscripts, updater, ayarlar ve küçük resim önbelleği düzeltmeleri ile `ci.yml`

@@ -1,20 +1,20 @@
-Kararlılık, yol eşleşmesi, HLS/altyazı güvenilirliği ve arayüz iyileştirmeleri.
+Modüler çözümleyici mimarisi, akıllı `yt-dlp` güncelleme, derin kaynak keşfi ve performans iyileştirmeleri.
 
-## 0.18.2 ile gelenler
+## 0.18.3 ile gelenler
 
-- **İndirici kararlılığı:** Duraklatmada zamanlayıcı temizliği ve 1500 ms sonrası `SIGKILL` yükseltmesi, duraklatılmış öğe silme ve format değiştiren yeniden denemede kısmi dosya temizliği ile `AUDIO_LANGUAGE_UNAVAILABLE` hata sınıflandırması eklendi.
-- **HLS ve altyazı güvenliği:** `#EXT-X-MEDIA-SEQUENCE` işleme ve şifre çözme öncesi HTML/JSON/blok hizalama doğrulamaları sıkılaştırıldı; altyazı gömme işlemlerinde iptal (`AbortSignal`) desteği ve kasalı videolar için izole geçici dizin temizliği sağlandı.
-- **macOS ve Show Tracker düzeltmeleri:** Türkçe karakter/NFD-NFC yol eşleşmesi düzeltildi, yayınlanmamış boş sezonlar gizlendi ve oynatıcı durduğunda Show Tracker ilerleme bildirimi düzeltildi.
-- **Arayüz, ayarlar ve performans:** Ayarlarda senkron taslak ve klavye kaydetme kısayolu, kitaplıkta Türkçe arama uyumu ve ses yeniden deneme senkronu, genişletilmiş `Görünüm` menüsü, koleksiyon modalı iyileştirmesi ve sınırlı LRU küçük resim önbelleği eklendi.
-- **Dahili kod ve CI:** Userscript regex kaçış hatası düzeltildi (`v4 -> v5`), probe/updater kapanış temizliği güçlendirildi ve `main` dalı için macOS/Windows CI derleme kontrolü eklendi.
+- **Akıllı `yt-dlp` güncellemesi ve strateji zinciri:** Homebrew, `pipx`, `uv`, `pip`, `winget`, `scoop`, `choco` ve bağımsız kurulumları otomatik algılayan paket yöneticisi duyarlı güncelleme eklendi; YouTube `The page needs to be reloaded` ve istemci engelleri için çerezsiz + `player_client` geri dönüş zinciri, 40+ özel platform eşleşmesi ve kısaltılmış URL açma eklendi.
+- **Modüler çözümleyici ve `document_start` kancaları:** Çözümleyici `electron/lib/resolver/` altında odaklanmış modüllere ayrıldı; sayfa betikleri çalışmadan önce yüklenen `resolver-preload.js` ile medya prototip kancaları, `URL.createObjectURL(blob)` sentetik HLS/DASH manifest yakalama, açık Shadow DOM, `TextDecoder`, `crypto.subtle.decrypt`, `Hls`/`Shaka`/`dash.js` yakalama ve 2. aşama CDP derin ağ taraması eklendi.
+- **Derin statik keşif ve paralel yarış:** Chromium TLS ile 403/429 statik geri dönüşü, WordPress/DooPlay `POST` AJAX, oEmbed, RSS `<enclosure>`/`<media:content>`, `<mux-player>`, hex/yüzde/ters Base64 ve JS string birleştirme çıkarıcıları eklendi; bilinmeyen sitelerde paralel statik + `yt-dlp` yarışı ve başarısızlık takibiyle güncellenen host öğrenmesi eklendi.
+- **Doğrulama akışı, çerezli medya analizi ve ekstra araçlar:** Doğrulama isteyen kaynaklara satır içi **Tarayıcıda yakala** / **Yeniden dene** düğmeleri ve host bazlı oturum çerez belleği eklendi; çerezli progresif MP4 akışları aralıklı ISO-BMFF `moov` + pipe `ffprobe` ile analiz edilir; Ayarlar'da JS çalışma zamanı, `streamlink`, `gallery-dl`, `N_m3u8DL-RE` ve yerel YouTube PO Token sunucusu durumu görünür.
+- **Hata ve performans düzeltmeleri:** LRU çerez kavanozu önbelleği, ikili medya akışlarında `fetchTextOnce` erken kesmesi, `userscripts` `mtime` önbelleği, boşta `useThroughput` gereksiz yeniden çizim düzeltmesi ve kapanışta bellek/oturum temizliği eklendi (349/349 test).
 
 ## İndir
 
 | Sistem | Dosya |
 |---|---|
-| macOS Apple Silicon | `All-in-One-Downloader-0.18.2-arm64.dmg` |
-| macOS Intel | `All-in-One-Downloader-0.18.2-x64.dmg` |
-| Windows 10/11 64 bit | `All-in-One-Downloader-0.18.2-setup.exe` |
+| macOS Apple Silicon | `All-in-One-Downloader-0.18.3-arm64.dmg` |
+| macOS Intel | `All-in-One-Downloader-0.18.3-x64.dmg` |
+| Windows 10/11 64 bit | `All-in-One-Downloader-0.18.3-setup.exe` |
 
 Uygulama içindeki güncelleme denetimi açıksa yeni sürüm üstte bildirilir. Açılıştan yaklaşık 15 saniye sonra, ardından altı saatte bir kontrol edilir. Hemen kontrol etmek için Ayarlar → Uygulama → Güncellemeleri denetle kullanılabilir. Kurulum kullanıcı düğmeye bastığında başlar.
 

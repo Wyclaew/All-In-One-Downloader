@@ -1,3 +1,16 @@
+## 0.18.3 — modüler çözümleyici, akıllı yt-dlp güncelleme ve derin kaynak keşfi
+
+Çözümleyici `electron/lib/resolver/` altında 10 modüle bölündü ve `document_start`
+preload (`resolver-preload.js`), blob manifest / Shadow DOM / `TextDecoder` / Web
+Crypto / oynatıcı kancaları, Chromium TLS statik geri dönüşü, 2. aşama CDP derin
+tarama, paralel statik + `yt-dlp` yarışı ve başarısızlık takibiyle güncellenen host
+öğrenmesi eklendi. Paket yöneticisi duyarlı `yt-dlp` güncellemesi, YouTube çerezsiz +
+`player_client` strateji zinciri, kısaltılmış URL açma, WordPress `POST` AJAX / RSS /
+Mux / ters Base64 çıkarıcıları, çerezli MP4 `moov`/pipe-`ffprobe`, doğrulama isteyen
+kaynaklar için satır içi **Tarayıcıda yakala** düğmesi + oturum çerez belleği,
+opsiyonel `streamlink`/`gallery-dl`/`N_m3u8DL-RE`/PO Token tespiti ve çerez/userscript/UI
+performans düzeltmeleri dahil edildi.
+
 ## 0.18.2 — kararlılık, yol eşleşmesi ve arayüz iyileştirmeleri
 
 İndirici duraklatma/yeniden deneme ve kısmi dosya temizliği, HLS

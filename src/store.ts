@@ -132,7 +132,7 @@ export function useThroughput(downloads: Download[]) {
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      setSamples((prev) => [...prev.slice(1), ref.current])
+      setSamples((prev) => (ref.current === 0 && prev.every((v) => v === 0) ? prev : [...prev.slice(1), ref.current]))
     }, 600)
     return () => window.clearInterval(id)
   }, [])

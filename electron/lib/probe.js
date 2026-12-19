@@ -10,11 +10,21 @@
 
 const { spawn } = require('child_process')
 const store = require('./store')
-const { toolEnv, ytdlpPathOrThrow } = require('./binaries')
+const { toolEnv, ytdlpPathOrThrow, detectExtraTools } = require('./binaries')
 const { resolveCookieArg, exportCookieJar } = require('./browsers')
-const { resolvePage, assistedCapture, embedCandidatesFor } = require('./resolver')
-const { describeStream } = require('./mediainfo')
+const { resolvePage, assistedCapture, embedCandidatesFor, verifyCandidates, getHostSessionCookie, NATIVE_EMBED_HOST } = require('./resolver')
+const { describeStream, requestFileHeaders } = require('./mediainfo')
 const { uid, siteLabel, hostOf, num, resolvedArgs, settingNumber } = require('./util')
+const {
+  isCookieFailure,
+  isRetryableWithoutCookies,
+  isDedicatedExtractorHost,
+  isShortenerUrl,
+  baselineYtdlpArgs,
+  buildProbeStrategies,
+  sanitizeYtdlpArgs,
+} = require('./ytdlp-strategy')
+const { probeExternalTools } = require('./external-extractors')
 
 const { failureKind, retryDelay, sleep } = require('./recovery')
 const { rankCandidates } = require('./media-preferences')
@@ -29,13 +39,15 @@ const running = new Map() // sourceId -> child process
 const controllers = new Map()
 const metadataJobs = new Map()
 
-function baseArgs(settings) {
+function baseArgs(settings, extraTools = null, url = '') {
   const args = ['--no-warnings', '--ignore-config', '--socket-timeout', '20', '--retries', '3']
   const cookies = resolveCookieArg(settings.cookiesBrowser)
   if (cookies) args.push('--cookies-from-browser', cookies)
   // Set per source, not globally: two links can be resolving at the same moment,
   // one through the proxy and one straight out.
   args.push('--proxy', settings.proxy || '')
+  const baseline = baselineYtdlpArgs(url, extraTools)
+  if (baseline.length) args.push(...baseline)
   return args
 }
 
@@ -48,7 +60,7 @@ function runJsonOnce(url, extraArgs, settings, trackKey = null) {
       return reject(err)
     }
     // `--` so the address can only ever be read as an address, never as an option.
-    const args = [...baseArgs(settings), ...extraArgs, '--', url]
+    const args = [...baseArgs(settings, settings.extraTools || null, url), ...extraArgs, '--', url]
     const child = spawn(bin, args, { env: toolEnv(), windowsHide: true })
     if (trackKey) running.set(trackKey, child)
     let out = ''
@@ -118,6 +130,7 @@ const FRIENDLY = [
   ],
   [/cookies? (?:file|database).*(?:not found|unreadable)/i, () => 'Tarayıcı çerezleri okunamadı. Ayarlar → Erişim bölümünü kontrol et.'],
   [/sign in to confirm you.?re not a bot/i, () => 'Site bot doğrulaması istiyor. Ayarlar → Erişim\'den tarayıcı çerezlerini seç.'],
+  [/the page needs to be reloaded/i, () => 'YouTube sayfanın yenilenmesini istedi — çerez veya istemci uyumsuzluğu olabilir. yt-dlp\'yi güncelleyip tekrar dene.'],
   [/sign in to confirm your age|age.?restricted/i, () => 'Yaş doğrulaması gerekiyor. Ayarlar → Erişim\'den tarayıcı çerezlerini seç.'],
   [/private video|this video is private/i, () => 'Bu video özel.'],
   [/members.?only|available to this channel.s members/i, () => 'Bu içerik yalnızca kanal üyelerine açık.'],
@@ -163,27 +176,7 @@ function readableError(stderr, code) {
   return last || `yt-dlp ${code} koduyla çıktı`
 }
 
-/** True when the failure is the browser-cookie setting, not the link itself. */
-function isCookieFailure(text) {
-  return /cookies? (?:database|file)|cookiesfrombrowser|could not find .* cookies|çerez veritaban/i.test(
-    String(text || '')
-  )
-}
-
-/**
- * Failures a cookie-free retry can fix.
- *
- * Beyond an unreadable cookie store, sending cookies can itself be the problem:
- * given a signed-in session YouTube hands out format URLs from a different
- * client which then answer 403 when actually fetched, where an anonymous request
- * downloads fine. So a 403/401 or a bot-check prompt is worth one more attempt
- * without them before giving up.
- */
-function isRetryableWithoutCookies(text) {
-  const blob = String(text || '')
-  if (isCookieFailure(blob)) return true
-  return /http error 40[13]\b|\b403 forbidden|\b401 unauthorized|sign in to confirm/i.test(blob)
-}
+/** Helpers delegated to ytdlp-strategy.js (kept as exports for compatibility). */
 
 function bestThumb(node) {
   if (node.thumbnail) return node.thumbnail
@@ -263,13 +256,14 @@ function sizesFromFormats(node) {
   return sizes
 }
 
-function itemFromNode(node, source, index) {
+function itemFromNode(node, source, index, winningStrategy = null) {
   const url = node.webpage_url || node.url || node.original_url || ''
   const sizes = sizesFromFormats(node)
   const heights = Object.keys(sizes)
     .map(Number)
     .filter((h) => Number.isFinite(h) && h > 0)
   const best = heights.length ? sizes[Math.max(...heights)] : null
+  const parsed = parseTitle(node.title || '')
   return {
     id: uid('it'),
     sourceId: source.id,
@@ -289,13 +283,15 @@ function itemFromNode(node, source, index) {
     // Used later to avoid subtitling a video in the language it already speaks.
     language: node.language || null,
     audioTracks: (node.formats || []).filter((f) => f.acodec && f.acodec !== 'none').map((f) => ({ lang: f.language || '', name: f.format_note || '' })),
-    series: node.series || (parseTitle(node.title || '').episode ? parseTitle(node.title || '').title : null),
-    season: num(node.season_number) ?? parseTitle(node.title || '').season,
-    episode: num(node.episode_number) ?? parseTitle(node.title || '').episode,
+    series: node.series || (parsed.episode ? parsed.title : null),
+    season: num(node.season_number) ?? parsed.season,
+    episode: num(node.episode_number) ?? parsed.episode,
     site: siteLabel(url || source.url, node.extractor_key || node.ie_key),
     addedAt: Date.now(),
     // A flat-playlist entry with no duration needs a second look.
     enriched: node.duration !== undefined && node.duration !== null,
+    ...(winningStrategy?.ytdlpArgs?.length ? { ytdlpArgs: sanitizeYtdlpArgs(winningStrategy.ytdlpArgs) } : {}),
+    ...(winningStrategy?.noCookies ? { noCookies: true } : {}),
   }
 }
 
@@ -403,63 +399,237 @@ async function runProbe(source, playlistEnd, signal, previousJar) {
     diagnostics.addEvent(source, 'start', 'Çözümleme başladı')
     source.note = source.useProxy ? 'Güvenli bağlantı hazırlanıyor' : null
     source.error = null
+    source.actionHint = null
     // A rescan replaces the found media but leaves downloads alone.
     s.items = s.items.filter((i) => i.sourceId !== source.id)
     source.count = 0
   })
-  const settings = { ...await sourceSettings(globalSettings, source, signal), browserCookieJar: previousJar }
+  const extraTools = ytdlpOff ? null : await detectExtraTools().catch(() => null)
+  const settings = { ...await sourceSettings(globalSettings, source, signal), browserCookieJar: previousJar, extraTools }
   store.commit(() => { source.stage = ytdlpOff ? 'resolver' : 'ytdlp'; source.note = null })
+
+  // Unwrap URL shorteners (t.co, bit.ly, etc.) before engine routing so both
+  // resolver-only and yt-dlp paths operate on the real destination URL.
+  let targetUrl = source.url
+  if (isShortenerUrl(targetUrl) && typeof requestFileHeaders === 'function' && !signal.aborted) {
+    const head = await requestFileHeaders(targetUrl, { proxy: settings.proxy || '', signal }, 'HEAD', 5000).catch(() => null)
+    if (head?.url && /^https?:\/\//i.test(head.url) && head.url !== targetUrl) {
+      targetUrl = head.url
+      note(source, `kısaltılmış bağlantı açıldı: ${hostOf(targetUrl)}`)
+    }
+  }
 
   // yt-dlp switched off in settings: no probing, no embed hand-off, no
   // enrichment through it. Every page goes to our own resolver.
   if (ytdlpOff) {
-    await tryResolve(source, settings, null)
+    await tryResolve(source, settings, null, targetUrl)
     return source
   }
 
-  // Dedicated platform extractors preserve playlists and account metadata.
-  // General movie/player pages start with the application's own discovery.
-  const dedicated = /(^|\.)(youtube\.com|youtu\.be|vimeo\.com|soundcloud\.com|tiktok\.com|instagram\.com|twitch\.tv|dailymotion\.com|facebook\.com|twitter\.com|x\.com|bilibili\.com)$/.test(hostOf(source.url))
+  const targetHost = hostOf(targetUrl)
+  const hostProfile = store.getHostProfile?.(targetHost) || null
+  const dedicated = isDedicatedExtractorHost(targetUrl)
   let ownError = null
-  const triedOwn = settings.resolverFirst !== false && settings.useResolver !== false && !dedicated
-  if (triedOwn) {
-    await tryResolve(source, settings, null)
-    if (signal.aborted || source.status === 'ready') return source
-    ownError = source.error
-    store.commit(() => { source.status = 'probing'; source.stage = 'ytdlp'; source.note = 'Alternatif çözümleme motoru deneniyor'; source.error = null })
-  }
-  const fallbackToOwn = async (error) => {
-    if (!triedOwn) await tryResolve(source, effective, error)
-    else store.commit(() => { source.status = 'error'; source.stage = null; source.note = null; source.error = ownError || error || 'Oynatılabilir akış bulunamadı.' })
-  }
+  let ownActionHint = null
+  let ownBlocked = false
+  let triedOwn = false
+  let json = null
+  let effective = settings
+  let failure = null
+  let racedYtdlpErr = null
+  let missingTool = false
+  let winningStrategy = null
 
   const extra = ['-J', '--flat-playlist']
   if (playlistEnd > 0) extra.push('--playlist-end', String(playlistEnd))
 
-  let json = null
-  let effective = settings
-  let failure = null
-  let missingTool = false
+  // Parallel hedged race on first encounter with an unknown non-dedicated host:
+  // run fast static discovery alongside yt-dlp so whichever finds valid media
+  // first wins immediately and aborts the other.
+  const canRace =
+    !dedicated &&
+    !hostProfile?.engine &&
+    settings.resolverFirst !== false &&
+    settings.useResolver !== false
 
-  try {
-    const res = await runJson(source.url, extra, effective, source.id)
-    json = res.json
-  } catch (err) {
-    const message = err.message || 'yt-dlp çalıştırılamadı.'
-    missingTool = !!(err && err.code === 'NO_YTDLP')
-    // A broken cookie setting shouldn't cost the user their list: drop cookies
-    // for this run, say so, and carry on.
-    if (!missingTool && settings.cookiesBrowser && isCookieFailure(err.raw || message)) {
-      effective = { ...settings, cookiesBrowser: '' }
-      store.toast(`${message} Çerezsiz denendi.`, 'warn')
-      try {
-        const res = await runJson(source.url, extra, effective, source.id)
-        json = res.json
-      } catch (retryErr) {
-        failure = retryErr.message
+  if (canRace) {
+    const raceStaticCtrl = new AbortController()
+    const raceYtdlpCtrl = new AbortController()
+    const onParentAbort = () => { raceStaticCtrl.abort(); raceYtdlpCtrl.abort() }
+    signal.addEventListener('abort', onParentAbort, { once: true })
+    try {
+      let browserCookieJar = settings.browserCookieJar || getHostSessionCookie?.(targetUrl) || null
+      const staticTask = resolvePage(targetUrl, {
+        staticOnly: true,
+        browserCookieJar,
+        preferredAudioLanguage: settings.preferredAudioLanguage || 'en',
+        signal: raceStaticCtrl.signal,
+        proxy: settings.proxy || '',
+        useUserScripts: settings.useUserScripts !== false,
+        blockRules: { extraBlockedHosts: settings.extraBlockedHosts, blockTrackers: settings.blockTrackers },
+        minStreamSeconds: settingNumber(settings.minStreamSeconds, 120),
+        timeoutMs: Math.min(15000, Math.max(8000, settingNumber(settings.resolverTimeout, 45000))),
+      }).then((res) => ({ kind: 'static', res })).catch(() => ({ kind: 'static', res: null }))
+
+      const ytdlpTask = runJson(targetUrl, extra, { ...effective, signal: raceYtdlpCtrl.signal }, source.id)
+        .then((res) => ({ kind: 'ytdlp', res }))
+        .catch((err) => ({ kind: 'ytdlp', err }))
+
+      const first = await Promise.race([staticTask, ytdlpTask])
+      if (first.kind === 'static' && first.res?.candidates?.length) {
+        raceYtdlpCtrl.abort()
+        store.rememberHostProfile(targetHost, { engine: 'static', ads: (first.res.adsSkipped || 0) > 0 })
+        applyResolution(source, first.res, null)
+        return source
       }
+      if (first.kind === 'static' && (first.res?.challengeRequired || first.res?.failure?.errorKind === 'network-blocked' || first.res?.networkBlocked)) {
+        raceYtdlpCtrl.abort()
+        applyResolution(source, first.res, null)
+        return source
+      }
+      if (first.kind === 'static' && first.res?.embeds?.length && NATIVE_EMBED_HOST) {
+        const nativeEmbeds = first.res.embeds.filter((u) => NATIVE_EMBED_HOST.test(u))
+        if (nativeEmbeds.length && (await probeEmbeds(source, nativeEmbeds, settings))) {
+          raceYtdlpCtrl.abort()
+          return source
+        }
+      }
+      if (first.kind === 'ytdlp' && first.res?.json && typeof first.res.json === 'object') {
+        const nodes = first.res.json._type === 'playlist' ? (first.res.json.entries || []) : [first.res.json]
+        if (nodes.some((n) => n && (n.url || n.webpage_url || n.id))) {
+          raceStaticCtrl.abort()
+          json = first.res.json
+        }
+      }
+
+      if (!json && !signal.aborted) {
+        const second = await (first.kind === 'static' ? ytdlpTask : staticTask)
+        if (second.kind === 'static' && second.res?.candidates?.length) {
+          store.rememberHostProfile(targetHost, { engine: 'static', ads: (second.res.adsSkipped || 0) > 0 })
+          applyResolution(source, second.res, null)
+          return source
+        }
+        if (second.kind === 'static' && (second.res?.challengeRequired || second.res?.failure?.errorKind === 'network-blocked' || second.res?.networkBlocked)) {
+          applyResolution(source, second.res, null)
+          return source
+        }
+        if (second.kind === 'static' && second.res?.embeds?.length && NATIVE_EMBED_HOST) {
+          const nativeEmbeds = second.res.embeds.filter((u) => NATIVE_EMBED_HOST.test(u))
+          if (nativeEmbeds.length && (await probeEmbeds(source, nativeEmbeds, settings))) return source
+        }
+        if (second.kind === 'ytdlp' && second.res?.json && typeof second.res.json === 'object') {
+          json = second.res.json
+        } else if (second.kind === 'ytdlp' && second.err) {
+          racedYtdlpErr = second.err
+          missingTool = !!(second.err && second.err.code === 'NO_YTDLP')
+          failure = second.err.message || 'yt-dlp çalıştırılamadı.'
+        } else if (first.kind === 'ytdlp' && first.err) {
+          racedYtdlpErr = first.err
+          missingTool = !!(first.err && first.err.code === 'NO_YTDLP')
+          failure = first.err.message || 'yt-dlp çalıştırılamadı.'
+        }
+      }
+    } finally {
+      signal.removeEventListener('abort', onParentAbort)
+      raceStaticCtrl.abort()
+      raceYtdlpCtrl.abort()
+    }
+  } else {
+    triedOwn = settings.resolverFirst !== false && settings.useResolver !== false && !dedicated && hostProfile?.engine !== 'yt-dlp'
+    if (triedOwn) {
+      await tryResolve(source, settings, null, targetUrl)
+      if (signal.aborted || source.status === 'ready') return source
+      if (source.actionHint === 'capture') {
+        return source
+      }
+      ownBlocked = !!source.networkBlocked
+      ownError = source.error
+      ownActionHint = source.actionHint || null
+      if (ownBlocked) return source
+      store.recordHostFailure?.(targetHost)
+      store.commit(() => { source.status = 'probing'; source.stage = 'ytdlp'; source.note = 'Alternatif çözümleme motoru deneniyor'; source.error = null; source.actionHint = null })
+    }
+  }
+  const tryExternalFallback = async () => {
+    if (signal.aborted || ownBlocked) return false
+    const ext = await probeExternalTools(targetUrl, {
+      proxy: effective.proxy || '',
+      signal,
+      cookieFile: settings.browserCookieJar || getHostSessionCookie?.(targetUrl) || null,
+    }).catch(() => null)
+    if (!ext?.candidates?.length || signal.aborted) return false
+    const verified = await verifyCandidates(ext.candidates, { proxy: effective.proxy || '', signal }).catch(() => [])
+    const pool = verified.length ? verified : ext.candidates
+    applyResolution(source, { ...ext, candidates: pool }, null)
+    return source.status === 'ready'
+  }
+  const fallbackToOwn = async (error) => {
+    if (!triedOwn) {
+      await tryResolve(source, effective, error, targetUrl)
+      if (signal.aborted || source.status === 'ready' || source.actionHint === 'capture') return
+      await tryExternalFallback()
     } else {
-      failure = message
+      if (await tryExternalFallback()) return
+      store.commit(() => {
+        source.status = 'error'
+        source.stage = null
+        source.note = null
+        source.error = ownError || error || 'Oynatılabilir akış bulunamadı.'
+        source.actionHint = ownActionHint
+      })
+    }
+  }
+
+  if (!json && !missingTool) {
+    // Try remembered winning yt-dlp strategy first for this host when available.
+    const savedStrategy = hostProfile?.ytdlpStrategy
+    const savedArgs = savedStrategy?.ytdlpArgs ? sanitizeYtdlpArgs(savedStrategy.ytdlpArgs) : []
+    const firstSettings = savedStrategy?.noCookies ? { ...effective, cookiesBrowser: '' } : effective
+    const firstArgs = savedArgs.length ? [...extra, ...savedArgs] : extra
+
+    try {
+      if (racedYtdlpErr) throw racedYtdlpErr
+      const res = await runJson(targetUrl, firstArgs, firstSettings, source.id)
+      json = res.json
+      effective = firstSettings
+      if (savedStrategy && (savedStrategy.noCookies || savedArgs.length)) {
+        winningStrategy = { noCookies: !!savedStrategy.noCookies, ytdlpArgs: savedArgs }
+      }
+      failure = null
+    } catch (err) {
+      if (savedStrategy) store.recordHostFailure?.(targetHost)
+      const message = err.message || 'yt-dlp çalıştırılamadı.'
+      missingTool = !!(err && err.code === 'NO_YTDLP')
+      if (!missingTool) {
+        const rawErr = err.raw || message
+        const strategies = buildProbeStrategies(targetUrl, settings, rawErr, extraTools)
+        // If a saved strategy failed, also try the plain default invocation once.
+        if (savedStrategy) strategies.unshift({ label: 'Varsayılan ayarlarla yeniden deneniyor', noCookies: false, extraArgs: [] })
+        let lastMessage = message
+        let toastedCookie = false
+        for (const strategy of strategies) {
+          if (signal.aborted) break
+          const candidateSettings = strategy.noCookies ? { ...settings, cookiesBrowser: '' } : { ...settings }
+          if (strategy.noCookies && settings.cookiesBrowser && !toastedCookie && isCookieFailure(rawErr)) {
+            toastedCookie = true
+            store.toast(`${message} Çerezsiz denendi.`, 'warn')
+          }
+          note(source, strategy.label)
+          try {
+            const res = await runJson(targetUrl, [...extra, ...strategy.extraArgs], candidateSettings, source.id)
+            json = res.json
+            effective = candidateSettings
+            winningStrategy = { noCookies: !!strategy.noCookies, ytdlpArgs: strategy.extraArgs }
+            lastMessage = null
+            break
+          } catch (retryErr) {
+            lastMessage = retryErr.message || lastMessage
+          }
+        }
+        failure = lastMessage
+      } else {
+        failure = message
+      }
     }
   }
   if (signal.aborted) return source
@@ -472,7 +642,7 @@ async function runProbe(source, playlistEnd, signal, previousJar) {
    * player.vimeo.com/video/ID. Cheap enough to always try before the resolver.
    */
   if (failure && !missingTool) {
-    const derived = embedCandidatesFor(source.url)
+    const derived = embedCandidatesFor(targetUrl)
     if (derived.length && (await probeEmbeds(source, derived, effective))) return source
   }
 
@@ -509,7 +679,7 @@ async function runProbe(source, playlistEnd, signal, previousJar) {
   }
 
   const playable = nodes.filter((n) => n && (n.url || n.webpage_url || n.id))
-  const items = playable.map((n, i) => itemFromNode(n, source, i))
+  const items = playable.map((n, i) => itemFromNode(n, source, i, winningStrategy))
 
   // yt-dlp answered but found nothing playable — our resolver may still see it.
   if (!items.length) {
@@ -532,6 +702,13 @@ async function runProbe(source, playlistEnd, signal, previousJar) {
     s.items.push(...items)
   })
 
+  if (targetHost) {
+    store.rememberHostProfile(targetHost, {
+      engine: 'yt-dlp',
+      ...(winningStrategy ? { ytdlpStrategy: winningStrategy } : {}),
+    })
+  }
+
   enrich(source.id, effective).catch(() => {})
   return source
 }
@@ -543,6 +720,7 @@ async function runProbe(source, playlistEnd, signal, previousJar) {
 function itemFromCandidate(candidate, source, index, title, userAgent, total, thumbnail) {
   const info = candidate.info || null
   const suffix = total > 1 ? ` · akış ${index + 1}` : ''
+  const parsed = parseTitle(title || '')
   return {
     id: uid('it'),
     sourceId: source.id,
@@ -562,9 +740,9 @@ function itemFromCandidate(candidate, source, index, title, userAgent, total, th
     subtitles: require('./text-tracks').mergeTextTracks(info?.subtitles || [], candidate.subtitles || []),
     audioTracks: info?.audioTracks || [],
     language: candidate.language || null,
-    series: parseTitle(title || '').episode ? parseTitle(title || '').title : null,
-    season: parseTitle(title || '').season,
-    episode: parseTitle(title || '').episode,
+    series: parsed.episode ? parsed.title : null,
+    season: parsed.season,
+    episode: parsed.episode,
     isLive: info?.live ?? null,
     durationSource: info?.durationSource || null,
     filesizeSource: info?.filesizeSource || null,
@@ -600,7 +778,7 @@ function itemFromCandidate(candidate, source, index, title, userAgent, total, th
  * Run the in-house resolver and turn whatever it finds into media items.
  * Always leaves the source in a terminal state, never spinning.
  */
-async function tryResolve(source, settings, fallbackError) {
+async function tryResolve(source, settings, fallbackError, targetUrl = source.url) {
   if (settings.useResolver === false) {
     store.commit(() => {
       source.status = 'error'
@@ -624,8 +802,8 @@ async function tryResolve(source, settings, fallbackError) {
 
   // Hand the resolver the user's browser session so pages that want them signed
   // in behave the same as in their own browser.
-  let browserCookieJar = settings.browserCookieJar || null
-  if (settings.cookiesBrowser) {
+  let browserCookieJar = settings.browserCookieJar || getHostSessionCookie?.(source.url) || null
+  if (settings.cookiesBrowser && !browserCookieJar) {
     store.commit(() => { source.note = 'tarayıcı oturumu alınıyor' })
     browserCookieJar = await exportCookieJar(settings.cookiesBrowser, { signal: settings.signal }).catch(() => null)
   }
@@ -636,7 +814,7 @@ async function tryResolve(source, settings, fallbackError) {
 
   let result = null
   try {
-    result = await resolvePage(source.url, {
+    result = await resolvePage(targetUrl, {
       browserCookieJar,
       preferredAudioLanguage: settings.preferredAudioLanguage || 'en',
       signal: settings.signal,
@@ -649,6 +827,9 @@ async function tryResolve(source, settings, fallbackError) {
       },
       minStreamSeconds: settingNumber(settings.minStreamSeconds, 120),
       timeoutMs: Math.max(8000, settingNumber(settings.resolverTimeout, 45000)),
+      onEarlyEmbeds: settings.useYtdlp !== false
+        ? async (earlyEmbeds) => probeEmbeds(source, earlyEmbeds, settings)
+        : null,
       onProgress: (message) => {
         const live = store.findSource(source.id)
         if (live && !settings.signal?.aborted) note(live, message)
@@ -657,6 +838,8 @@ async function tryResolve(source, settings, fallbackError) {
   } catch (err) {
     console.error('[resolver]', err)
   }
+
+  if (result?.earlyEmbedHandled) return
 
   // Remember which engine did the work so the next page on this site skips
   // straight to it.
@@ -740,14 +923,18 @@ function applyResolution(source, result, fallbackError) {
 
   if (!candidates.length) {
     const adsOnly = result && result.adsSkipped > 0
+    const networkBlocked = result?.failure?.errorKind === 'network-blocked' || !!result?.networkBlocked
+    const needsCapture = !!(result?.challengeRequired || result?.accessRequired || result?.failure?.status >= 400 || result?.timedOut)
     store.commit(() => {
       source.status = 'error'
       source.stage = null
       source.note = null
+      source.networkBlocked = networkBlocked
+      source.actionHint = networkBlocked ? null : needsCapture ? 'capture' : null
       const shortest =
         result && Number.isFinite(result.shortest) ? Math.round(result.shortest) : null
       source.error =
-        result?.failure?.errorKind === 'network-blocked' || result?.networkBlocked
+        networkBlocked
           ? `Site bu ağın IP adresini engelliyor. Bu, internet bağlantısının kesik olduğu anlamına gelmez. ${source.useProxy ? 'Bu kaynak için VPN / vekili kapatıp yeniden taramayı deneyebilirsin.' : 'Siteyi tarayıcıda kontrol edebilir veya bu kaynak için başka bir ağ yolunu seçebilirsin.'}`
           : result && result.encrypted
           ? 'Bu akış DRM korumalı — indirilemez.'
@@ -784,6 +971,8 @@ function applyResolution(source, result, fallbackError) {
     source.count = items.length
     source.status = 'ready'
     source.error = drmOnly ? 'Bulunan akışlar DRM korumalı — indirilemez.' : null
+    source.actionHint = null
+    source.networkBlocked = false
     source.stage = null
     source.note = null
     source.resolvedBy =
@@ -791,7 +980,11 @@ function applyResolution(source, result, fallbackError) {
         ? 'tarayıcıda yakalandı'
         : result.engine === 'browser'
           ? 'tarayıcı motoru'
-          : 'sayfa taraması'
+          : result.engine === 'streamlink'
+            ? 'streamlink'
+            : result.engine === 'gallery-dl'
+              ? 'gallery-dl'
+              : 'sayfa taraması'
     source.probedAt = Date.now()
     s.items.push(...items)
   })
@@ -861,7 +1054,7 @@ function enrich(sourceId, settingsOverride = null, { force = false } = {}) {
               })
             }
             if (active(item) && needsMetadata(item) && settings.useYtdlp !== false) {
-              const { json } = await runJson(item.url, ['-J', '--no-playlist', ...(item.resolved ? resolvedArgs(item.resolved) : [])],
+              const { json } = await runJson(item.url, ['-J', '--no-playlist', ...(item.resolved ? resolvedArgs(item.resolved, item.url) : [])],
                 { ...settings, cookiesBrowser: item.resolved ? '' : settings.cookiesBrowser })
               patch(item, (live) => {
                 const sizes = sizesFromFormats(json)
@@ -969,8 +1162,8 @@ async function captureSource(sourceId) {
     const settings = { ...await sourceSettings(store.getState().settings, source, controller.signal), browserCookieJar: previousJar }
     store.commit(() => { source.stage = 'resolver'; source.note = 'Tarayıcı penceresi açılıyor' })
 
-    let browserCookieJar = settings.browserCookieJar || null
-    if (settings.cookiesBrowser) {
+    let browserCookieJar = settings.browserCookieJar || getHostSessionCookie?.(source.url) || null
+    if (settings.cookiesBrowser && !browserCookieJar) {
       browserCookieJar = await exportCookieJar(settings.cookiesBrowser, { signal: settings.signal }).catch(() => null)
     }
 
@@ -995,6 +1188,17 @@ async function captureSource(sourceId) {
       })
     } catch (err) {
       console.error('[assisted]', err)
+    }
+
+    if (
+      settings.useYtdlp !== false &&
+      result &&
+      !(result.candidates || []).length &&
+      (result.embeds || []).length &&
+      !controller.signal.aborted
+    ) {
+      const viaEmbed = await probeEmbeds(source, result.embeds, settings)
+      if (viaEmbed) return source
     }
 
     if (!controller.signal.aborted && store.findSource(sourceId)) applyResolution(source, result, 'Pencere kapatıldı, akış yakalanmadı.')

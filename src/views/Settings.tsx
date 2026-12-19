@@ -6,6 +6,7 @@ import type {
   BrowserOption,
   Settings as SettingsShape,
   Tools,
+  ExtraTools,
   TorStatus,
   UpdateState,
   UserScript as UserScriptInfo,
@@ -49,6 +50,7 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
     (raw) => raw.trim() || 'tr,en'
   )
   const [subsTools, setSubsTools] = useState<{ ffsubsync: boolean } | null>(null)
+  const [extraTools, setExtraTools] = useState<ExtraTools | null>(null)
   const [blockedHosts, setBlockedHosts, commitBlockedHosts] = useSyncedDraft(
     settings.extraBlockedHosts,
     (extraBlockedHosts) => patch({ extraBlockedHosts }),
@@ -86,6 +88,9 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
     api.proxyPresets().then((list) => {
       if (alive && list) setPresets(list)
     })
+    api.getExtraTools().then((extra) => {
+      if (alive && extra) setExtraTools(extra)
+    })
     return () => {
       alive = false
     }
@@ -99,6 +104,9 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
     setUpdating(false)
     if (res) onToast(res.message, res.ok ? 'ok' : 'warn')
     onRefreshTools()
+    api.getExtraTools(true).then((extra) => {
+      if (extra) setExtraTools(extra)
+    })
   }
 
   return (
@@ -770,7 +778,13 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
         <ToolLine
           name="yt-dlp"
           ok={!!tools?.ytdlp && tools.ytdlp.runnable !== false}
-          version={tools?.ytdlp?.version || null}
+          version={
+            tools?.ytdlp?.version
+              ? tools.ytdlp.installLabel
+                ? `${tools.ytdlp.version} · ${tools.ytdlp.installLabel}`
+                : tools.ytdlp.version
+              : null
+          }
           path={tools?.ytdlp?.path || null}
           okLabel={T.settings.ytdlpFound}
           missingLabel={tools?.ytdlp?.error || T.settings.ytdlpMissing}
@@ -796,8 +810,66 @@ export default function Settings({ settings, tools, vaultExists, onRefreshTools,
           {T.settings.toolsHint} <code className="mono">{tools?.installHint || 'brew install yt-dlp ffmpeg'}</code>
         </p>
 
+        {extraTools ? (
+          <div style={{ marginTop: 14 }}>
+            <p className="set-hint" style={{ marginBottom: 6, fontWeight: 600 }}>
+              Çözümleyici Motorları ve Araçlar
+            </p>
+            <OptionalToolLine
+              name="JS çalışma zamanı"
+              ok={!!extraTools.jsRuntime}
+              value={extraTools.jsRuntime ? `${extraTools.jsRuntime.name} (${extraTools.jsRuntime.version})` : 'Yok'}
+              path={extraTools.jsRuntime?.path || null}
+            />
+            <OptionalToolLine
+              name="Tarayıcı TLS taklidi"
+              ok={extraTools.impersonate.supported}
+              value={extraTools.impersonate.supported ? `${extraTools.impersonate.targets.length} hedef hazır` : 'Yok'}
+              path={extraTools.impersonate.supported ? extraTools.impersonate.targets.slice(0, 4).join(', ') : null}
+            />
+            <OptionalToolLine
+              name="Streamlink"
+              ok={!!extraTools.streamlink?.runnable}
+              value={extraTools.streamlink?.version || 'Opsiyonel'}
+              path={extraTools.streamlink?.path || null}
+            />
+            <OptionalToolLine
+              name="gallery-dl"
+              ok={!!extraTools.galleryDl?.runnable}
+              value={extraTools.galleryDl?.version || 'Opsiyonel'}
+              path={extraTools.galleryDl?.path || null}
+            />
+            <OptionalToolLine
+              name="N_m3u8DL-RE"
+              ok={!!extraTools.nM3u8dlRe?.runnable}
+              value={extraTools.nM3u8dlRe?.version || 'Opsiyonel'}
+              path={extraTools.nM3u8dlRe?.path || null}
+            />
+            {extraTools.poTokenProvider ? (
+              <OptionalToolLine
+                name="YouTube PO Token"
+                ok={extraTools.poTokenProvider.available}
+                value={extraTools.poTokenProvider.available ? (extraTools.poTokenProvider.version || 'Aktif') : 'Opsiyonel'}
+                path={extraTools.poTokenProvider.available ? extraTools.poTokenProvider.endpoint : 'bgutil-ytdlp-pot-provider yerel sunucu algılanmadı'}
+              />
+            ) : null}
+            <p className="set-hint" style={{ marginTop: 6 }}>
+              Opsiyonel ek motorlar: <code className="mono">{extraTools.installHint}</code>
+            </p>
+          </div>
+        ) : null}
+
         <div className="set-inline" style={{ marginTop: 12 }}>
-          <Btn size="sm" icon="refresh" onClick={onRefreshTools}>
+          <Btn
+            size="sm"
+            icon="refresh"
+            onClick={() => {
+              onRefreshTools()
+              api.getExtraTools(true).then((extra) => {
+                if (extra) setExtraTools(extra)
+              })
+            }}
+          >
             {T.settings.recheck}
           </Btn>
           <Btn size="sm" icon="download" spinning={updating} disabled={updating} onClick={updateEngine}>
@@ -1120,6 +1192,30 @@ function ToolLine({
       <span className="sr-only" style={{ display: 'none' }}>
         {ok ? okLabel : missingLabel}
       </span>
+    </div>
+  )
+}
+
+function OptionalToolLine({
+  name,
+  ok,
+  value,
+  path,
+}: {
+  name: string
+  ok: boolean
+  value: string
+  path: string | null
+}) {
+  return (
+    <div className="tool-line">
+      <span className={`dot ${ok ? 'ok' : ''}`} style={ok ? undefined : { opacity: 0.35 }} />
+      <span className="name">{name}</span>
+      <span className="path truncate" title={path || ''}>
+        {path || 'Kurulu değil (opsiyonel)'}
+      </span>
+      <span className="mono dim" style={{ fontSize: 11 }}>{value}</span>
+      {ok ? <Icon name="check" size={13} /> : null}
     </div>
   )
 }

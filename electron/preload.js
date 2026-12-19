@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('api', {
 
   getState: () => ipcRenderer.invoke('app:state'),
   getTools: () => ipcRenderer.invoke('tools:get'),
+  getExtraTools: (force) => ipcRenderer.invoke('tools:extras', { force: !!force }),
   refreshTools: () => ipcRenderer.invoke('tools:refresh'),
   updateYtdlp: () => ipcRenderer.invoke('tools:update'),
   listBrowsers: () => ipcRenderer.invoke('browsers:list'),

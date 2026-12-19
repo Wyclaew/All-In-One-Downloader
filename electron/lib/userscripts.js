@@ -108,17 +108,38 @@ function parseHeader(source, file) {
 /* loading                                                                     */
 /* -------------------------------------------------------------------------- */
 
+let loadCache = null
+
+function invalidateLoadCache() {
+  loadCache = null
+}
+
 function load() {
+  const baseDir = dir()
   let files = []
   try {
-    files = fs.readdirSync(dir()).filter((f) => f.endsWith('.user.js'))
+    files = fs.readdirSync(baseDir).filter((f) => f.endsWith('.user.js')).sort()
   } catch {
+    loadCache = null
     return []
   }
 
+  let sig = `${baseDir}|`
+  const stats = []
+  for (const file of files) {
+    const full = path.join(baseDir, file)
+    try {
+      const st = fs.statSync(full)
+      sig += `${file}:${st.mtimeMs}:${st.size};`
+      stats.push({ file, full })
+    } catch {
+      /* file vanished */
+    }
+  }
+  if (loadCache && loadCache.sig === sig) return loadCache.scripts
+
   const out = []
-  for (const file of files.sort()) {
-    const full = path.join(dir(), file)
+  for (const { file, full } of stats) {
     let source = ''
     try {
       source = fs.readFileSync(full, 'utf8')
@@ -129,6 +150,7 @@ function load() {
     const meta = parseHeader(source, file)
     out.push({ ...meta, file, path: full, source, bytes: source.length })
   }
+  loadCache = { sig, scripts: out }
   return out
 }
 
@@ -760,6 +782,7 @@ function ensureBuiltins() {
       }
     }
     fs.writeFileSync(stamp, `${BUILTINS_VERSION}\n`, 'utf8')
+    invalidateLoadCache()
   } catch (err) {
     console.error('[userscripts] hazır script yazılamadı', err)
   }

@@ -144,12 +144,19 @@ function fileSizeOf(p) {
  * yt-dlp flags for a stream our own resolver found: without the page's Referer,
  * User-Agent and cookies most CDNs answer 403.
  */
-function resolvedArgs(resolved) {
+function resolvedArgs(resolved, targetUrl = null) {
   if (!resolved) return []
   const args = []
   if (resolved.userAgent) args.push('--user-agent', resolved.userAgent)
   if (resolved.referer) args.push('--referer', resolved.referer)
   if (resolved.origin) args.push('--add-header', `Origin:${resolved.origin}`)
+  try {
+    const { getStreamHeaders } = require('./mediainfo')
+    const extra = getStreamHeaders?.(targetUrl || resolved.pageUrl) || {}
+    for (const [k, v] of Object.entries(extra)) {
+      if (!/[\r\n\u0000]/.test(k) && !/[\r\n\u0000]/.test(v)) args.push('--add-header', `${k}:${v}`)
+    }
+  } catch { /* mediainfo unavailable */ }
   if (resolved.cookieFile) {
     try {
       if (fs.existsSync(resolved.cookieFile)) args.push('--cookies', resolved.cookieFile)

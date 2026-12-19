@@ -360,7 +360,7 @@ const MAX_HOST_PROFILES = 300
 function rememberHostProfile(host, data) {
   if (!host) return
   commit((s) => {
-    s.hostProfiles[host] = { ...(s.hostProfiles[host] || {}), ...data, at: Date.now() }
+    s.hostProfiles[host] = { ...(s.hostProfiles[host] || {}), ...data, failures: 0, at: Date.now() }
 
     // One entry per site would otherwise grow the state file forever. Keep the
     // most recent, since staleness is what makes an entry useless anyway.
@@ -371,6 +371,26 @@ function rememberHostProfile(host, data) {
         .slice(0, hosts.length - MAX_HOST_PROFILES)
         .forEach((stale) => delete s.hostProfiles[stale])
     }
+  })
+}
+
+/** Track consecutive failures on a remembered profile; reset cached strategy after 2 misses. */
+function recordHostFailure(host) {
+  if (!host) return
+  const existing = state.hostProfiles[host]
+  if (!existing) return
+  commit((s) => {
+    const cur = s.hostProfiles[host]
+    if (!cur) return
+    const next = (cur.failures || 0) + 1
+    if (next >= 2) {
+      delete cur.engine
+      delete cur.ytdlpStrategy
+      cur.failures = 0
+    } else {
+      cur.failures = next
+    }
+    cur.at = Date.now()
   })
 }
 
@@ -557,6 +577,7 @@ module.exports = {
   itemsOfSource,
   getHostProfile,
   rememberHostProfile,
+  recordHostFailure,
   ensureDownloadDir,
   rememberPosition,
   positionOf,

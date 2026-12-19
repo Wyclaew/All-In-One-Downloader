@@ -192,3 +192,18 @@ test('external player subtitles include Turkish labels and exclude thumbnail VTT
   assert.equal(mergeTextTracks([{ url: base + '/sub.vtt', lang: '', forced: false }], [{ url: base + '/sub.vtt', lang: 'tr', forced: true }])[0].lang, 'tr')
   assert.equal(mergeTextTracks([{ url: base + '/sub.vtt', lang: '', forced: false }], [{ url: base + '/sub.vtt', lang: 'tr', forced: true }])[0].forced, true)
 })
+
+test('embedCandidatesFor handles YouTube shorts/live, dai.ly and vkvideo', () => {
+  assert.ok(resolver.embedCandidatesFor('https://www.youtube.com/shorts/AbCdEf12345').includes('https://www.youtube.com/watch?v=AbCdEf12345'))
+  assert.ok(resolver.embedCandidatesFor('https://www.youtube.com/live/AbCdEf12345').includes('https://www.youtube.com/watch?v=AbCdEf12345'))
+  assert.ok(resolver.embedCandidatesFor('https://dai.ly/x8abcde').includes('https://www.dailymotion.com/embed/video/x8abcde'))
+  assert.ok(resolver.embedCandidatesFor('https://vkvideo.ru/video-12345_67890').includes('https://vk.com/video_ext.php?oid=-12345&id=67890'))
+})
+
+test('hostSessionCookies stores, retrieves and clears verified cookies per host', () => {
+  resolver.clearHostSessions()
+  resolver.rememberHostSessionCookie('https://www.example.org/ep1', '/tmp/cookie-test.txt')
+  assert.equal(resolver.getHostSessionCookie('https://example.org/ep2'), '/tmp/cookie-test.txt')
+  resolver.clearHostSessions()
+  assert.equal(resolver.getHostSessionCookie('https://example.org/ep2'), null)
+})

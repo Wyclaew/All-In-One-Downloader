@@ -435,6 +435,29 @@ async function fetchVia(url, options = {}) {
   }
 }
 
+/** Inspect the first bytes for real binary audio/video containers (never images/HTML/JSON). */
+function looksLikeBinaryMedia(buf) {
+  if (!buf || buf.length < 4) return false
+  // MP4 / M4V / MOV / M4A: bytes 4..7 === 'ftyp'
+  if (buf.length >= 8 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) return 'mp4'
+  // WebM / MKV (EBML)
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'webm'
+  // FLV
+  if (buf[0] === 0x46 && buf[1] === 0x4c && buf[2] === 0x56 && buf[3] === 0x01) return 'flv'
+  // OGG
+  if (buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) return 'ogg'
+  // MP3 (ID3 tag or valid MPEG sync word)
+  if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return 'mp3'
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x18) !== 0x08 && (buf[1] & 0x06) !== 0x00) return 'mp3'
+  // RIFF AVI / WAVE
+  if (buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) {
+    const tag = buf.subarray(8, 12).toString('ascii')
+    if (tag === 'AVI ') return 'avi'
+    if (tag === 'WAVE') return 'wav'
+  }
+  return null
+}
+
 function fetchTextOnce(url, {
   headers = {}, proxy = '', timeoutMs = 12000, maxBytes = 3 * 1024 * 1024,
   redirects = 5, headersFor = null, signal = null, allowBinaryText = false,
@@ -474,17 +497,32 @@ function fetchTextOnce(url, {
         : encoding === 'gzip' ? zlib.createGunzip() : encoding === 'deflate' ? zlib.createInflate() : null
       const body = decoder ? res.pipe(decoder) : res
       const chunks = []
+      let headBytes = null
       let size = 0
       let finished = false
       const timer = setTimeout(() => req.destroy(Object.assign(new Error('Sunucu zaman aşımına uğradı.'), { code: 'ETIMEDOUT' })), timeoutMs)
-      const finish = (error) => {
+      const finish = (error, earlyMedia = false) => {
         if (finished) return
         finished = true
         clearTimeout(timer)
         if (error) { req.destroy(); reject(error); return }
-        resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8'), finalUrl: target.href })
+        if (earlyMedia) {
+          resolve({ status: res.statusCode, headers: res.headers, text: '', headBytes, finalUrl: target.href })
+          return
+        }
+        const buf = Buffer.concat(chunks)
+        resolve({ status: res.statusCode, headers: res.headers, text: buf.toString('utf8'), headBytes: headBytes || buf.subarray(0, 32), finalUrl: target.href })
       }
       body.on('data', (chunk) => {
+        if (!headBytes) {
+          headBytes = Buffer.from(chunk.subarray(0, 32))
+          if (allowBinaryText && /octet-stream/i.test(type) && !encoding && looksLikeBinaryMedia(headBytes)) {
+            finish(null, true)
+            body.destroy()
+            res.destroy()
+            return
+          }
+        }
         size += chunk.length
         if (size > maxBytes) {
           finish(Object.assign(new Error('Yanıt boyut sınırını aştı.'), { code: 'RESPONSE_TOO_LARGE' }))
@@ -519,4 +557,5 @@ module.exports = {
   isSocks,
   checkProxy,
   fetchVia,
+  looksLikeBinaryMedia,
 }

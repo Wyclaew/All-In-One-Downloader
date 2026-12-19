@@ -11,6 +11,7 @@ import type {
   SubtitleSearch,
   Toast,
   Tools,
+  ExtraTools,
   TorStatus,
   UpdateState,
   UserScript,
@@ -30,8 +31,9 @@ interface Bridge {
   platform: string
   getState(): Promise<Result<AppState>>
   getTools(): Promise<Result<Tools>>
+  getExtraTools(force?: boolean): Promise<Result<ExtraTools>>
   refreshTools(): Promise<Result<Tools>>
-  updateYtdlp(): Promise<Result<{ ok: boolean; message: string }>>
+  updateYtdlp(): Promise<Result<{ ok: boolean; message: string; beforeVersion?: string | null; afterVersion?: string | null; method?: string }>>
   listBrowsers(): Promise<Result<BrowserOption[]>>
   addSource(input: string, useProxy?: boolean): Promise<Result<{ added: number }>>
   checkProxy(): Promise<Result<{ ok: boolean; message: string }>>
@@ -176,6 +178,7 @@ export const api = {
 
   getState: () => call(bridge.getState()),
   getTools: () => call(bridge.getTools()),
+  getExtraTools: (force = false) => call(bridge.getExtraTools(force)),
   refreshTools: () => call(bridge.refreshTools()),
   updateEngine: () => call(bridge.updateYtdlp()),
   listBrowsers: () => call(bridge.listBrowsers()),

@@ -14,9 +14,9 @@
 const fs = require('fs')
 const http = require('http')
 const https = require('https')
-const { execFile } = require('child_process')
+const { execFile, spawn } = require('child_process')
 const { toolEnv, ffprobePath } = require('./binaries')
-const { fetchVia, ffmpegEnv, agentsFor } = require('./proxy')
+const { fetchVia, ffmpegEnv, agentsFor, looksLikeBinaryMedia } = require('./proxy')
 const { num } = require('./util')
 
 const FFPROBE_TIMEOUT = 25000
@@ -24,10 +24,71 @@ const FETCH_TIMEOUT = 12000
 const MAX_MANIFEST = 2 * 1024 * 1024
 
 /* -------------------------------------------------------------------------- */
-/* headers                                                                     */
+/* headers & cached cookie jar parsing                                         */
 /* -------------------------------------------------------------------------- */
 
-/** Cookie header for `url`, read out of a Netscape jar. */
+const COOKIE_CACHE_MAX = 32
+const cookieJarCache = new Map() // jarFile -> { sig, entries }
+
+function clearCookieJarCache() {
+  cookieJarCache.clear()
+}
+
+function parseNetscapeJar(text) {
+  const entries = []
+  for (const raw of String(text || '').split('\n')) {
+    let line = raw.trim()
+    if (line.startsWith('#HttpOnly_')) line = line.slice('#HttpOnly_'.length)
+    else if (!line || line.startsWith('#')) continue
+    const parts = line.split('\t')
+    if (parts.length < 7) continue
+    entries.push({
+      bare: parts[0].replace(/^\./, ''),
+      includeSubdomains: parts[1] === 'TRUE',
+      cookiePath: parts[2] || '/',
+      secure: parts[3] === 'TRUE',
+      expiresMs: Number(parts[4]) > 0 ? Number(parts[4]) * 1000 : 0,
+      name: parts[5],
+      value: parts.slice(6).join('\t'),
+    })
+  }
+  return entries
+}
+
+function loadParsedJar(jarFile) {
+  let sig = null
+  try {
+    if (typeof fs.statSync === 'function') {
+      const st = fs.statSync(jarFile)
+      sig = `${st.mtimeMs}:${st.size}`
+    }
+  } catch {
+    return null
+  }
+  const cached = sig ? cookieJarCache.get(jarFile) : null
+  if (cached && cached.sig === sig) {
+    cookieJarCache.delete(jarFile)
+    cookieJarCache.set(jarFile, cached)
+    return cached.entries
+  }
+  let text = ''
+  try {
+    text = fs.readFileSync(jarFile, 'utf8')
+  } catch {
+    return null
+  }
+  const entries = parseNetscapeJar(text)
+  if (sig) {
+    if (cookieJarCache.size >= COOKIE_CACHE_MAX) {
+      const oldest = cookieJarCache.keys().next().value
+      if (oldest) cookieJarCache.delete(oldest)
+    }
+    cookieJarCache.set(jarFile, { sig, entries })
+  }
+  return entries
+}
+
+/** Cookie header for `url`, read out of a Netscape jar (cached by mtime+size). */
 function cookieHeaderFor(jarFile, url) {
   if (!jarFile) return ''
   let host, target
@@ -38,33 +99,85 @@ function cookieHeaderFor(jarFile, url) {
     return ''
   }
 
-  let text = ''
-  try {
-    text = fs.readFileSync(jarFile, 'utf8')
-  } catch {
-    return ''
-  }
+  const entries = loadParsedJar(jarFile)
+  if (!entries || !entries.length) return ''
 
+  const now = Date.now()
+  const pathname = target.pathname || '/'
   const pairs = []
-  for (const raw of text.split('\n')) {
-    let line = raw.trim()
-    if (line.startsWith('#HttpOnly_')) line = line.slice('#HttpOnly_'.length)
-    else if (!line || line.startsWith('#')) continue
-
-    const parts = line.split('\t')
-    if (parts.length < 7) continue
-    const domain = parts[0]
-    const bare = domain.replace(/^\./, '')
-    const matches = host === bare || (parts[1] === 'TRUE' && host.endsWith(`.${bare}`))
-    const cookiePath = parts[2] || '/'
-    const pathname = target.pathname || '/'
-    const pathMatches = pathname === cookiePath || (pathname.startsWith(cookiePath) && (cookiePath.endsWith('/') || pathname[cookiePath.length] === '/'))
-    if (!matches || !pathMatches) continue
-    if (parts[3] === 'TRUE' && target.protocol !== 'https:') continue
-    if (Number(parts[4]) > 0 && Number(parts[4]) * 1000 <= Date.now()) continue
-    pairs.push(`${parts[5]}=${parts.slice(6).join('\t')}`)
+  for (const e of entries) {
+    const matches = host === e.bare || (e.includeSubdomains && host.endsWith(`.${e.bare}`))
+    if (!matches) continue
+    const pathMatches = pathname === e.cookiePath || (pathname.startsWith(e.cookiePath) && (e.cookiePath.endsWith('/') || pathname[e.cookiePath.length] === '/'))
+    if (!pathMatches) continue
+    if (e.secure && target.protocol !== 'https:') continue
+    if (e.expiresMs > 0 && e.expiresMs <= now) continue
+    pairs.push(`${e.name}=${e.value}`)
   }
   return pairs.join('; ')
+}
+
+/* -------------------------------------------------------------------------- */
+/* per-origin in-memory session headers                                        */
+/* -------------------------------------------------------------------------- */
+
+const SAFE_SESSION_HEADER = /^(?:accept-language|x-playback-session-id|x-token|x-auth-token|x-api-key|authorization)$/i
+const streamHeaders = new Map() // normalized url -> { origin, headers }
+
+function sanitizeHeaderValue(value) {
+  if (typeof value !== 'string') return ''
+  const cleaned = value.trim()
+  if (!cleaned || cleaned.length > 1024 || /[\r\n\u0000]/.test(cleaned)) return ''
+  return cleaned
+}
+
+function originOfSafe(url) {
+  try { return new URL(String(url || '')).origin } catch { return '' }
+}
+
+function rememberStreamHeaders(url, headers) {
+  const origin = originOfSafe(url)
+  if (!origin || !headers || typeof headers !== 'object') return
+  const clean = {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (!SAFE_SESSION_HEADER.test(k)) continue
+    const val = sanitizeHeaderValue(String(v ?? ''))
+    if (val) clean[k.toLowerCase()] = val
+  }
+  if (!Object.keys(clean).length) return
+  const key = String(url).split('#')[0]
+  if (streamHeaders.has(key)) streamHeaders.delete(key)
+  else if (streamHeaders.size >= 200) {
+    const oldest = streamHeaders.keys().next().value
+    if (oldest) streamHeaders.delete(oldest)
+  }
+  streamHeaders.set(key, { origin, headers: clean })
+}
+
+function getStreamHeaders(url) {
+  const targetOrigin = originOfSafe(url)
+  if (!targetOrigin) return {}
+  const key = String(url).split('#')[0]
+  const entry = streamHeaders.get(key)
+  if (entry && entry.origin === targetOrigin) return { ...entry.headers }
+  return {}
+}
+
+function clearStreamHeaders() {
+  streamHeaders.clear()
+}
+
+function sniffMediaMagic(buf) {
+  if (!buf || buf.length < 4) return null
+  // Reject common non-media signatures explicitly.
+  if (buf[0] === 0x3c || buf[0] === 0x7b || buf[0] === 0x5b) return null // '<', '{', '['
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return null // PNG
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return null // JPEG
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return null // GIF
+  if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return null // PDF
+  if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) return null // ZIP
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return null
+  return looksLikeBinaryMedia(buf)
 }
 
 /** ffmpeg wants one CRLF-terminated blob for extra headers. */
@@ -74,6 +187,8 @@ function ffprobeHeaderArgs(url, resolved) {
   const lines = []
   if (resolved.referer) lines.push(`Referer: ${resolved.referer}`)
   if (resolved.origin) lines.push(`Origin: ${resolved.origin}`)
+  const extra = getStreamHeaders(url)
+  for (const [k, v] of Object.entries(extra)) lines.push(`${k}: ${v}`)
   const cookie = cookieHeaderFor(resolved.cookieFile, url)
   if (cookie) lines.push(`Cookie: ${cookie}`)
   if (resolved.userAgent) args.push('-user_agent', resolved.userAgent)
@@ -86,6 +201,8 @@ function fetchHeaders(url, resolved) {
     'User-Agent': (resolved && resolved.userAgent) || 'Mozilla/5.0',
     Accept: '*/*',
   }
+  const extra = getStreamHeaders(url)
+  for (const [k, v] of Object.entries(extra)) headers[k] = v
   if (resolved && resolved.referer) headers.Referer = resolved.referer
   if (resolved && resolved.origin) headers.Origin = resolved.origin
   const cookie = cookieHeaderFor(resolved && resolved.cookieFile, url)
@@ -98,6 +215,226 @@ const positive = (value) => { const n = num(value); return n > 0 ? n : null }
 /* -------------------------------------------------------------------------- */
 /* ffprobe                                                                     */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * Pure-JS ISO-BMFF (MP4/M4V/MOV/M4A) container metadata reader.
+ * Walks `moov` -> `mvhd` (duration) and `trak`/`tkhd` (width/height) without
+ * spawning external processes. Strict bounds prevent malformed box loops.
+ */
+function parseMp4Metadata(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16) return null
+  let duration = null
+  let width = null
+  let height = null
+  let boxes = 0
+
+  const walk = (start, end, depth = 0) => {
+    if (depth > 5) return
+    let offset = start
+    while (offset + 8 <= end && ++boxes <= 256) {
+      let size = buf.readUInt32BE(offset)
+      const type = buf.subarray(offset + 4, offset + 8).toString('ascii')
+      let headerSize = 8
+      if (size === 1) {
+        if (offset + 16 > end) break
+        const hi = buf.readUInt32BE(offset + 8)
+        const lo = buf.readUInt32BE(offset + 12)
+        size = hi * 0x100000000 + lo
+        headerSize = 16
+      } else if (size === 0) {
+        size = end - offset
+      }
+      if (!Number.isFinite(size) || size < headerSize || offset + size > end) break
+      const bodyStart = offset + headerSize
+      const bodyEnd = offset + size
+
+      if (type === 'moov' || type === 'trak') {
+        walk(bodyStart, bodyEnd, depth + 1)
+      } else if (type === 'mvhd' && bodyStart + 20 <= bodyEnd) {
+        const version = buf[bodyStart]
+        let timescale = 0
+        let rawDur = 0
+        if (version === 1 && bodyStart + 32 <= bodyEnd) {
+          timescale = buf.readUInt32BE(bodyStart + 20)
+          rawDur = buf.readUInt32BE(bodyStart + 24) * 0x100000000 + buf.readUInt32BE(bodyStart + 28)
+        } else if (version === 0 && bodyStart + 20 <= bodyEnd) {
+          timescale = buf.readUInt32BE(bodyStart + 12)
+          rawDur = buf.readUInt32BE(bodyStart + 16)
+        }
+        if (timescale > 0 && rawDur > 0) {
+          const secs = rawDur / timescale
+          if (Number.isFinite(secs) && secs > 0 && secs < 86400 * 14) duration = Math.round(secs * 100) / 100
+        }
+      } else if (type === 'tkhd' && bodyStart + 84 <= bodyEnd) {
+        const version = buf[bodyStart]
+        const dimOffset = version === 1 ? bodyStart + 88 : bodyStart + 76
+        if (dimOffset + 8 <= bodyEnd) {
+          const w = buf.readUInt32BE(dimOffset) >>> 16
+          const h = buf.readUInt32BE(dimOffset + 4) >>> 16
+          if (w > 0 && h > 0 && w <= 16384 && h <= 16384 && (!height || h > height)) {
+            width = w
+            height = h
+          }
+        }
+      }
+      offset += size
+    }
+  }
+
+  // Locate `moov` even if preceded by truncated boxes (e.g. tail range chunk).
+  walk(0, buf.length, 0)
+  if (!duration && !height) {
+    const idx = buf.indexOf(Buffer.from('moov', 'ascii'))
+    if (idx >= 4 && idx + 4 <= buf.length) walk(idx - 4, buf.length, 0)
+  }
+  return duration || height ? { duration, width, height, hasVideo: !!(width && height), hasAudio: false, container: 'mp4' } : null
+}
+
+/** Scope-safe byte-range GET returning a bounded Buffer (recomputes cookies per hop). */
+function fetchRangeBytes(url, start, end, resolved, timeoutMs = 6000) {
+  if (resolved?.signal?.aborted) return Promise.resolve(null)
+  let agents
+  try { agents = resolved?.proxy ? agentsFor(resolved.proxy) : null } catch { return Promise.resolve(null) }
+  if (resolved?.proxy && !agents) return Promise.resolve(null)
+  const maxBytes = Math.max(1024, Math.min(512 * 1024, end - start + 1))
+  const started = Date.now()
+  const firstOrigin = originOfSafe(url)
+  const visit = (targetUrl, redirects = 5) => new Promise((resolve) => {
+    let target
+    try { target = new URL(targetUrl) } catch { return resolve(null) }
+    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || resolved?.signal?.aborted) return resolve(null)
+    const remaining = timeoutMs - (Date.now() - started)
+    if (remaining <= 0) return resolve(null)
+    const headers = { ...fetchHeaders(target.href, resolved), 'Accept-Encoding': 'identity', Range: `bytes=${start}-${end}` }
+    if (target.origin !== firstOrigin) delete headers.Origin
+    let settled = false, timer, req
+    const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
+    try {
+      req = (target.protocol === 'https:' ? https : http).request(target, {
+        method: 'GET', headers, agent: agents?.[target.protocol], signal: resolved?.signal,
+        autoSelectFamily: !resolved?.proxy,
+      }, (res) => {
+        const status = res.statusCode
+        if (res.headers.location && status >= 300 && status < 400 && redirects > 0) {
+          res.destroy()
+          let next
+          try { next = new URL(res.headers.location, target).href } catch { return finish(null) }
+          settled = true; clearTimeout(timer)
+          return resolve(visit(next, redirects - 1))
+        }
+        if (status !== 200 && status !== 206) { res.destroy(); return finish(null) }
+        if (/(?:text\/html|application\/(?:json|xml))/i.test(res.headers['content-type'] || '')) { res.destroy(); return finish(null) }
+        const chunks = []
+        let total = 0
+        res.on('data', (chunk) => {
+          const take = Math.min(chunk.length, maxBytes - total)
+          if (take > 0) { chunks.push(chunk.subarray(0, take)); total += take }
+          if (total >= maxBytes) { res.destroy(); finish(Buffer.concat(chunks)) }
+        })
+        res.once('end', () => finish(Buffer.concat(chunks)))
+        res.once('error', () => finish(chunks.length ? Buffer.concat(chunks) : null))
+      })
+      req.on('error', () => finish(null))
+      timer = setTimeout(() => { req.destroy(); finish(null) }, remaining)
+      req.end()
+    } catch { finish(null) }
+  })
+  return visit(url)
+}
+
+function ffprobeBuffer(buf, signal) {
+  return new Promise((resolve) => {
+    const bin = ffprobePath()
+    if (!bin || !Buffer.isBuffer(buf) || buf.length < 32 || signal?.aborted) return resolve(null)
+    let child
+    try {
+      child = spawn(bin, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', '-i', 'pipe:0'], {
+        env: toolEnv(), windowsHide: true,
+      })
+    } catch {
+      return resolve(null)
+    }
+    let out = '', done = false
+    const finish = (val) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(val)
+    }
+    const onAbort = () => { try { child.kill() } catch {} finish(null) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(onAbort, 8000)
+    timer.unref?.()
+    child.stdout.on('data', (c) => { out += c; if (out.length > 2 * 1024 * 1024) onAbort() })
+    child.stderr.on('data', () => {})
+    child.on('error', () => finish(null))
+    child.on('close', () => {
+      if (!out.trim()) return finish(null)
+      try {
+        const data = JSON.parse(out)
+        const format = data.format || {}
+        const streams = Array.isArray(data.streams) ? data.streams : []
+        if (/^(png_pipe|image2|mjpeg|jpeg_pipe|webp_pipe|gif|bmp_pipe|svg)/i.test(format.format_name || '')) return finish(null)
+        const video = streams.filter((s) => s.codec_type === 'video')
+        const audio = streams.filter((s) => s.codec_type === 'audio')
+        let height = 0, width = 0
+        for (const s of video) { const h = num(s.height) || 0; if (h > height) { height = h; width = num(s.width) || 0 } }
+        let duration = positive(format.duration)
+        if (!duration) for (const s of streams) { const d = positive(s.duration); if (d && (!duration || d > duration)) duration = d }
+        finish({
+          duration: duration || null, width: width || null, height: height || null,
+          size: positive(format.size), bitrate: positive(format.bit_rate), container: format.format_name || null,
+          hasVideo: video.length > 0, hasAudio: audio.length > 0,
+          audioTracks: audio.map((a) => ({ lang: a.tags?.language || '', name: a.tags?.title || '', index: a.index })),
+          failed: false,
+        })
+      } catch { finish(null) }
+    })
+    child.stdin.on('error', () => {})
+    try { child.stdin.end(buf) } catch { finish(null) }
+  })
+}
+
+/**
+ * Cookie-safe metadata probe for progressive files when direct `ffprobe <url>`
+ * is skipped to avoid leaking cookies across redirects. Reads bounded header/tail
+ * ranges through our own scope-checked HTTP client and inspects locally.
+ */
+async function probeScopedMedia(url, resolved, fileSize = null) {
+  if (resolved?.signal?.aborted) return null
+  const head = await fetchRangeBytes(url, 0, 262143, resolved, 6000)
+  if (!head || head.length < 16 || !sniffMediaMagic(head)) return null
+  let parsed = parseMp4Metadata(head)
+  if ((!parsed?.duration || !parsed?.height) && fileSize && fileSize > 524288 && !resolved?.signal?.aborted) {
+    const tail = await fetchRangeBytes(url, Math.max(0, fileSize - 262144), fileSize - 1, resolved, 6000)
+    if (tail && tail.length >= 16) {
+      const fromTail = parseMp4Metadata(tail)
+      if (fromTail) {
+        parsed = {
+          duration: parsed?.duration || fromTail.duration || null,
+          width: parsed?.width || fromTail.width || null,
+          height: parsed?.height || fromTail.height || null,
+          hasVideo: !!(parsed?.hasVideo || fromTail.hasVideo),
+          hasAudio: !!(parsed?.hasAudio || fromTail.hasAudio),
+          container: parsed?.container || fromTail.container || 'mp4',
+        }
+      }
+    }
+  }
+  if (parsed?.duration && parsed?.height) return { ...parsed, size: fileSize || null, bitrate: null, audioTracks: [], failed: false }
+  const piped = await ffprobeBuffer(head, resolved?.signal)
+  if (piped) {
+    return {
+      ...piped,
+      duration: piped.duration || parsed?.duration || null,
+      width: piped.width || parsed?.width || null,
+      height: piped.height || parsed?.height || null,
+      size: fileSize || piped.size || null,
+    }
+  }
+  return parsed ? { ...parsed, size: fileSize || null, bitrate: null, audioTracks: [], failed: false } : null
+}
 
 /** { duration, width, height, size, container, hasAudio } or null. */
 function ffprobeMedia(url, resolved) {
@@ -223,6 +560,7 @@ async function fetchManifest(url, resolved) {
     })
     return {
       text: String(res.text || ''),
+      headBytes: res.headBytes || null,
       finalUrl: res.finalUrl || url,
       size: num(res.headers && res.headers['content-length']),
       status: res.status,
@@ -939,6 +1277,10 @@ async function describeStream(url, resolved) {
       Object.assign(info, manifest.access); info.rejected = true; return info
     } else if (/^(?:video|audio)\//i.test(manifest.contentType || '') && manifest.status >= 200 && manifest.status < 300) {
       kind = info.kind = 'file'
+    } else if (manifest.status >= 200 && manifest.status < 300 && sniffMediaMagic(manifest.headBytes)) {
+      kind = info.kind = 'file'
+      info.playable = true
+      info.live = false
     }
     if (info.duration) info.durationSource = 'manifest'
   }
@@ -963,8 +1305,12 @@ async function describeStream(url, resolved) {
   applyPlayerMetadata(info, resolved?.playerMetadata)
   let probed = null
   if (info.live !== true && (!info.duration || !info.height) && (kind !== 'hls' || mediaPlaylist) && !info.drm && !resolved?.signal?.aborted) {
-    if (resolved?.cookieFile) info.metadataLimitReason = 'scoped-cookie'
-    probed = await ffprobeMedia(url, resolved)
+    if (resolved?.cookieFile) {
+      info.metadataLimitReason = 'scoped-cookie'
+      if (kind === 'file') probed = await probeScopedMedia(url, resolved, fileProbe?.size || info.filesize || null)
+    } else {
+      probed = await ffprobeMedia(url, resolved)
+    }
     if (probed) {
       if (kind === 'file' && !resolved?._contentRetried && /(?:^|,)(?:hls|dash)(?:,|$)/i.test(probed.container || '')) return describeStream(url, { ...resolved, kind: 'unknown', _contentRetried: true })
       if (!info.duration && info.live !== true && probed.duration) { info.duration = probed.duration; info.durationSource = 'probe' }
@@ -1108,4 +1454,12 @@ module.exports = {
   accessEvidence,
   applyPlayerMetadata,
   estimateVariantSizes,
+  rememberStreamHeaders,
+  getStreamHeaders,
+  clearStreamHeaders,
+  clearCookieJarCache,
+  sniffMediaMagic,
+  parseMp4Metadata,
+  probeScopedMedia,
+  requestFileHeaders,
 }

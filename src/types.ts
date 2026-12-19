@@ -20,8 +20,10 @@ export interface Source {
   /** What the source is doing right now, and a human line about it. */
   stage?: 'network' | 'ytdlp' | 'resolver' | null
   note?: string | null
-  /** 'yt-dlp' | 'sayfa taraması' | 'tarayıcı motoru' */
+  /** 'yt-dlp' | 'sayfa taraması' | 'tarayıcı motoru' | 'streamlink' | 'gallery-dl' */
   resolvedBy?: string | null
+  actionHint?: 'capture' | 'login' | 'retry' | null
+  networkBlocked?: boolean
   attempts?: number
   elapsedMs?: number
   network?: { kind: 'direct' | 'tor' | 'proxy'; isolated?: boolean; label?: string }
@@ -82,6 +84,8 @@ export interface MediaItem {
   variants?: number[]
   /** Stream is protected by a key system we won't touch. */
   drm?: boolean
+  ytdlpArgs?: string[]
+  noCookies?: boolean
 }
 
 export type DownloadStatus = 'queued' | 'running' | 'paused' | 'done' | 'error' | 'canceled'
@@ -103,6 +107,7 @@ export interface Download {
   useProxy?: boolean
   /** Set after a cookie-related failure so the retry runs without cookies. */
   noCookies?: boolean
+  ytdlpArgs?: string[]
   resolved?: Resolved | null
   subtitlePath?: string | null
   subtitleLanguage?: string | null
@@ -404,9 +409,27 @@ export interface ProgressEvent {
 
 export interface Tools {
   ffprobe?: { path: string; version?: string | null; runnable?: boolean; error?: string | null } | null
-  ytdlp: { path: string; version: string | null; runnable?: boolean; error?: string | null } | null
+  ytdlp: {
+    path: string
+    version: string | null
+    runnable?: boolean
+    error?: string | null
+    installMethod?: string
+    installLabel?: string
+  } | null
   ffmpeg: { path: string; version: string | null; runnable?: boolean; error?: string | null } | null
   platform: string
+  installHint: string
+}
+
+export interface ExtraTools {
+  jsRuntime: { name: string; path: string; version: string; arg: string } | null
+  impersonate: { supported: boolean; targets: string[] }
+  ytdlpFlags: { jsRuntimes: boolean; remoteComponents: boolean; impersonate: boolean }
+  streamlink: { path: string; version: string | null; runnable: boolean } | null
+  galleryDl: { path: string; version: string | null; runnable: boolean } | null
+  nM3u8dlRe?: { path: string; version: string | null; runnable: boolean } | null
+  poTokenProvider?: { available: boolean; endpoint: string; version: string | null }
   installHint: string
 }
 

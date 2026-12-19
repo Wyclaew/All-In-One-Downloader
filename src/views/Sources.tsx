@@ -386,7 +386,19 @@ export default function Sources({
                     {progressLabel}{source.note && source.note !== progressLabel ? ` — ${source.note}` : ''}
                   </div>
                 ) : source.error ? (
-                  <div className="group-note bad">{source.error}</div>
+                  <div className="group-note bad">
+                    <span>{source.error}</span>
+                    {source.actionHint === 'capture' || /Tarayıcıda yakala|\b403\b|oturum|doğrulama/i.test(source.error) ? (
+                      <span className="group-note-actions">
+                        <Btn size="sm" icon="target" onClick={() => api.captureSource(source.id)}>
+                          Tarayıcıda yakala
+                        </Btn>
+                        <Btn size="sm" variant="ghost" icon="refresh" onClick={() => rescan(source)}>
+                          Yeniden dene
+                        </Btn>
+                      </span>
+                    ) : null}
+                  </div>
                 ) : source.note ? (
                   <div className="group-note" role="status">{source.note}</div>
                 ) : null}

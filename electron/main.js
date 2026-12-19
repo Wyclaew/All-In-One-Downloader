@@ -437,8 +437,12 @@ function handle(channel, fn) {
 function registerIpc() {
   handle('app:state', () => store.getState())
   handle('tools:get', () => binaries.detectTools())
+  handle('tools:extras', (opts) => binaries.detectExtraTools({ force: !!opts?.force }))
   handle('browsers:list', () => browsers.detectBrowsers({ force: true }))
-  handle('tools:refresh', () => binaries.detectTools({ force: true }))
+  handle('tools:refresh', () => {
+    binaries.clearExtraToolsCache()
+    return binaries.detectTools({ force: true })
+  })
   handle('tools:update', () => binaries.updateYtdlp())
 
   handle('source:add', ({ input, useProxy = false } = {}) => {
@@ -1237,6 +1241,8 @@ if (!app.requestSingleInstanceLock()) {
     mediaInspection.shutdown()
     downloader.killAll()
     probe.killAll()
+    try { require('./lib/resolver').clearHostSessions() } catch { /* ignore */ }
+    try { const mi = require('./lib/mediainfo'); mi.clearStreamHeaders(); mi.clearCookieJarCache() } catch { /* ignore */ }
     network.shutdown()
     // A background Tor belongs to this app; leaving it running after we quit
     // would be a process the user never started and cannot see.

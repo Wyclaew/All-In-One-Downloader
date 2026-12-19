@@ -67,3 +67,48 @@ test('discovery refuses non-HTTP protocols, credentials, control characters and 
   assert.ok(result.sources.every((s) => !/private|user:|secret|alert|a%0A/.test(s.url)))
   assert.equal(discoverSources({ file: 'https://example.test/a\\u000A.mp4' }, base).sources.length, 0)
 })
+
+test('oEmbed link tags, JS string concatenation, array join and SPA state expose sources', () => {
+  const html = `
+    <link rel="alternate" type="application/json+oembed" href="/oembed.json?url=1">
+    <script>
+      window.__INITIAL_STATE__ = {"playback":{"sources":[{"url":"/state/master.m3u8","type":"application/x-mpegURL"}]}};
+      var a = "https://cdn.example.test/" + "concat/" + "video.m3u8";
+      var b = ['https:', '', 'cdn.example.test', 'joined', 'video.mp4'].join('/');
+      hls.loadSource('https://cdn.example.test/loaded/index.m3u8');
+    </script>
+  `
+  const result = discoverSources(html, base)
+  assert.deepEqual(result.oembeds, ['https://player.example.test/oembed.json?url=1'])
+  const urls = result.sources.map((s) => s.url)
+  assert.ok(urls.includes('https://player.example.test/state/master.m3u8'))
+  assert.ok(urls.includes('https://cdn.example.test/concat/video.m3u8'))
+  assert.ok(urls.includes('https://cdn.example.test/joined/video.mp4'))
+  assert.ok(urls.includes('https://cdn.example.test/loaded/index.m3u8'))
+})
+
+test('hex strings, percent-encoded URLs, reversed base64, RSS, mux-player and query hints expose sources', () => {
+  const { decodeHexStrings, decodePercentUrls, sourceKind } = require('../electron/lib/source-discovery')
+  const hexUrl = Buffer.from('https://cdn.example.test/hex/video.m3u8', 'utf8').toString('hex')
+  assert.equal(decodeHexStrings(`var s = "${hexUrl}";`), 'https://cdn.example.test/hex/video.m3u8')
+  assert.equal(decodePercentUrls('href="https%3A%2F%2Fcdn.example.test%2Fpct%2Fmaster.m3u8"'), 'https://cdn.example.test/pct/master.m3u8')
+  assert.equal(sourceKind('https://cdn.example.test/play?format=m3u8'), 'hls')
+  assert.equal(sourceKind('https://cdn.example.test/play?format=mpd'), 'dash')
+  assert.equal(sourceKind('https://cdn.example.test/play?mime=video%2Fmp4'), 'file')
+
+  const revB64 = Buffer.from('{"file":"https://cdn.example.test/rev/stream.m3u8"}', 'utf8').toString('base64').split('').reverse().join('')
+  const html = `
+    <script>var h = "${hexUrl}"; var r = "${revB64}";</script>
+    <a href="https://tracker.example.test/go?url=https%3A%2F%2Fcdn.example.test%2Fquery%2Fclip.mp4">link</a>
+    <enclosure url="https://cdn.example.test/pod/ep1.mp3" type="audio/mpeg" />
+    <media:content url="https://cdn.example.test/rss/movie.mp4" type="video/mp4" />
+    <mux-player playback-id="ZxYwVu987654"></mux-player>
+  `
+  const urls = discoverSources(html, base).sources.map((s) => s.url)
+  assert.ok(urls.includes('https://cdn.example.test/hex/video.m3u8'))
+  assert.ok(urls.includes('https://cdn.example.test/rev/stream.m3u8'))
+  assert.ok(urls.includes('https://cdn.example.test/query/clip.mp4'))
+  assert.ok(urls.includes('https://cdn.example.test/pod/ep1.mp3'))
+  assert.ok(urls.includes('https://cdn.example.test/rss/movie.mp4'))
+  assert.ok(urls.includes('https://stream.mux.com/ZxYwVu987654.m3u8'))
+})

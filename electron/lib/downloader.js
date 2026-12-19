@@ -9,10 +9,11 @@ const path = require('path')
 const { spawn } = require('child_process')
 const { Notification } = require('electron')
 const store = require('./store')
-const { toolEnv, ytdlpPathOrThrow, ffmpegPath } = require('./binaries')
+const { toolEnv, ytdlpPathOrThrow, ffmpegPath, detectExtraTools } = require('./binaries')
 const { resolveCookieArg } = require('./browsers')
 const { uid, num, clamp, fileSizeOf, resolvedArgs, safeName, settingNumber } = require('./util')
 const { readableError, isRetryableWithoutCookies } = require('./probe')
+const { baselineYtdlpArgs, buildDownloadFallbackArgs, sanitizeYtdlpArgs } = require('./ytdlp-strategy')
 const ownengine = require('./ownengine')
 const { failureKind, retryDelay } = require('./recovery')
 const { formatSelector, rankCandidates, languageCode } = require('./media-preferences')
@@ -64,7 +65,7 @@ async function prepareNetwork(download, settings, job) {
   return { ...settings, proxyUrl }
 }
 
-function buildArgs(download, settings, printFile) {
+function buildArgs(download, settings, printFile, extraTools = null) {
   const args = [
     '--ignore-config',
     '--no-warnings',
@@ -119,7 +120,7 @@ function buildArgs(download, settings, printFile) {
   if (download.resolved) {
     // The page's own headers and cookies; a browser-profile cookie jar would be
     // the wrong origin here.
-    args.push(...resolvedArgs(download.resolved))
+    args.push(...resolvedArgs(download.resolved, download.url))
   } else if (settings.cookiesBrowser && !download.noCookies) {
     const cookies = resolveCookieArg(settings.cookiesBrowser)
     if (cookies) args.push('--cookies-from-browser', cookies)
@@ -151,6 +152,13 @@ function buildArgs(download, settings, printFile) {
       '--compat-options',
       'no-keep-subs'
     )
+  }
+
+  if (!download.resolved) {
+    const baseline = baselineYtdlpArgs(download.url, extraTools)
+    if (baseline.length) args.push(...baseline)
+    const saved = sanitizeYtdlpArgs(download.ytdlpArgs)
+    if (saved.length) args.push(...saved)
   }
 
   // `--` ends the options: whatever the address turns out to be, yt-dlp reads it
@@ -790,14 +798,18 @@ function scheduleRecovery(download, settings, error) {
 async function prepareRecovery(download, settings, job) {
   if (download.refreshPending && download.resolved?.pageUrl) {
     store.commit(() => { download.note = 'Akış adresi yenileniyor…' })
-    const { resolvePage } = require('./resolver')
+    const { resolvePage, getHostSessionCookie } = require('./resolver')
     const { exportCookieJar } = require('./browsers')
+    const { hostOf } = require('./util')
     let jar = settings.cookiesBrowser ? await exportCookieJar(settings.cookiesBrowser, { signal: job.abort.signal }).catch(() => null) : null
     if (!jar && download.resolved.cookieFile && fs.existsSync(download.resolved.cookieFile)) jar = download.resolved.cookieFile
+    if (!jar) jar = getHostSessionCookie?.(download.resolved.pageUrl) || null
     holdCookie(job, jar)
+    const profile = store.getHostProfile?.(hostOf(download.resolved.pageUrl))
     const result = await resolvePage(download.resolved.pageUrl, {
       browserCookieJar: jar, proxy: proxyFor(download, settings), signal: job.abort.signal,
       timeoutMs: settingNumber(settings.resolverTimeout, 45000),
+      preferEngine: profile?.engine || null,
       preferredAudioLanguage: download.preferredAudioLanguage || settings.preferredAudioLanguage || 'en',
       minStreamSeconds: settingNumber(settings.minStreamSeconds, 120),
       useUserScripts: settings.useUserScripts !== false,
@@ -959,7 +971,8 @@ async function startYtdlp(download, settings) {
   try { prepareStorage(download, settings, job); settings = await prepareNetwork(download, settings, job); await prepareRecovery(download, settings, job) } catch (err) {
     return settle(job, download, settings, { paused: job.paused, canceled: job.canceled, error: err.message, raw: err })
   }
-  const args = buildArgs(download, settings, job.printFile)
+  const extraTools = download.resolved ? null : await detectExtraTools().catch(() => null)
+  const args = buildArgs(download, settings, job.printFile, extraTools)
   const child = spawn(bin, args, { env: toolEnv(), windowsHide: true })
   job.child = child
   job.watchdog = setInterval(() => {
@@ -1044,6 +1057,19 @@ async function startYtdlp(download, settings) {
       ) {
         download.noCookies = true
         return requeue(`${message} Çerezsiz yeniden deneniyor.`)
+      }
+
+      // Adaptive extractor fallback (e.g. YouTube player_client rotation or
+      // TLS impersonation on 403/format-unavailable failures).
+      if (!download.resolved) {
+        const fbAttempt = download.ytdlpFallbackAttempt || 0
+        const fallback = buildDownloadFallbackArgs(download.url, job.stderrTail || message, extraTools, fbAttempt)
+        if (fallback) {
+          download.ytdlpFallbackAttempt = fbAttempt + 1
+          if (fallback.noCookies) download.noCookies = true
+          download.ytdlpArgs = sanitizeYtdlpArgs(fallback.extraArgs)
+          return requeue(fallback.note)
+        }
       }
 
       const requested = languageCode(download.preferredAudioLanguage || settings.preferredAudioLanguage)
@@ -1332,7 +1358,9 @@ function enqueue({ item, url, title, site, sourceId, quality, audioOnly, categor
     quality: quality === undefined ? settings.defaultQuality : Number(quality) || 0,
     audioOnly: !!audioOnly,
     categoryId: categoryId || null,
-    noCookies: false,
+    noCookies: !!item?.noCookies,
+    ytdlpArgs: item?.ytdlpArgs ? sanitizeYtdlpArgs(item.ytdlpArgs) : [],
+    ytdlpFallbackAttempt: 0,
     noEmbedThumbnail: false,
     status: 'queued',
     stage: null,
